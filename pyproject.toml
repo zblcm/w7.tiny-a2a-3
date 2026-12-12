@@ -1,0 +1,16 @@
+[project]
+name = "tiny-a2a-3"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["aiohttp>=3.12,<4"]
+
+[project.scripts]
+a2a = "a2a.cli:main"
+a2ad = "a2a.daemon:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["a2a"]
