@@ -28,6 +28,7 @@ AgyAdapter  CodexAdapter
 | [a2a/daemon.py](../a2a/daemon.py) | `Service` 与 Unix HTTP 路由 (`create_app` / `serve`): 维护 `state.lock` + `socket.lock` 双进程锁, 全局结构写锁 `write_lock` 与按端点索引的 `endpoint_locks`, 编排两阶段孵化锁交接, 并发投递, 整批准入归档与失效指针 `gc`. |
 | [a2a/client.py](../a2a/client.py) | Python SDK (`AsyncClient` 与同步包装 `Client`): 同一连接内自动顺带同步 AGY 运行凭证并调用 `/v1/*` 接口. |
 | [a2a/cli.py](../a2a/cli.py) | `a2a` 命令行入口: 各级子命令共享 `--json` / `--as` / `--socket`, 支持 `--endpoint` / `--raw` 裸值输出与紧凑状态视图. |
+| [templates/](../templates/README.md) | 面向 Agent 的配套文案样例: 双宿主通用 `AGENTS.md` 规则片段 ([AGENTS_SNIPPET.md](../templates/AGENTS_SNIPPET.md)) 与双子协作工作流 ([SKILL.md](../templates/skills/twin-workflow/SKILL.md)). |
 | [tests/](../tests/) | 隔离单元与端到端测试集 (`fakes.py` 模拟双宿主协议桩, `asyncio.Event` 并发锁时序验证与真实子进程重启测试). |
 
 ---

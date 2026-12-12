@@ -119,6 +119,7 @@ client.archive_twin()
 - [Antigravity 接入笔记 (integrations/agy.md)](docs/integrations/agy.md): `ConversationService` RPC, 凭证同步与 `transcript.jsonl` 解析.
 - [Codex 接入笔记 (integrations/codex.md)](docs/integrations/codex.md): `codex app-server` WebSocket 协议与 `archived_sessions` 识别.
 - [后续演进观察 (ISSUES.md)](docs/ISSUES.md): 跨轮保留的宿主协议观察.
+- [Agent 规则注入与 Twin 协作 Skill 模板 (templates/)](templates/README.md): 可直接复制到双宿主全局配置的 `AGENTS.md` 片段与 `twin-workflow` skill 样例.
 - [开发协作规约 (AGENTS.md)](AGENTS.md): 仓库布局, `WorkingPlan.md` 流程与工程品味约定.
 
 运行全套无外部宿主副作用的隔离测试集:
