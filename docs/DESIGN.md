@@ -1,21 +1,32 @@
 # 核心机制与设计取舍
 
-本文记录 `tiny-a2a-3` 核心机制的设计初衷与不变量约定.
+本文记录 `tiny-a2a-3` 关键机制背后的设计原因与边界不变量.
 
-## 1. Endpoint 唯一底座与上层纯指针 Alias
+---
 
-`tiny-a2a-3` 不区分"正式注册成员"与"免注册临时会话":
-- 底层唯一物理实体是 `Endpoint` (`<harness>:<thread_id>`), 统一使用一套 `spawn`、`send`、`status`、`archive`.
-- `twin` (相对于当前会话的对称 1v1 结对) 与 `name` / `@group` (面向多 Agent 分工的全局别名) 均只是浮在 `Endpoint` 之上的纯指针映射 (`state.json`).
-- 系统不复制宿主的会话状态或历史记录: 会话是 `idle`、`active` 还是 `archived`, 全部在操作当下向宿主实时读取.
+## 1. Endpoint 唯一底座与不可变快照 `Registry`
+
+系统彻底取消"正式注册成员"与"免注册临时会话"的双轨划分:
+- 物理会话的唯一标识是 `Endpoint` (`<harness>:<thread_id>`), 所有会话共享同一套 `spawn`, `send`, `status`, `archive`.
+- `twin` (对称 1v1 结对) 与 `name` / `@group` (全局命名与群组) 仅作为纯指针存放在 `state.json` 中; 系统不缓存会话运行态或消息历史, 会话状态始终向宿主实时读取.
+- **写时复制与严格加载**: 所有结构变更均在 `Registry.draft()` 副本上校验并经同目录 `0600` 临时文件 `fsync` + `os.replace` 原子提交后才替换内存引用, 读请求与 `send` 无需加写锁即可拿到一致快照. 启动加载严格拒绝重复键, 一对多名字, 悬空组成员或非对称 `twin` 边, 不做静默吞错修复.
+- **改名与抢占语义**: `name` 与 `Endpoint` 保持 1v1 双向唯一. 已命名端点改名时原地更新各 `group` 引用并保序去重; 目标 `name` 已被占用时必须显式 `--force` 抢占 (接手该 `name` 原有群籍, 原持有端退回无名状态, 双方 `twin` 不受影响). 仅 `name rm`, `archive`, `gc` 及确证已归档/消失的旧 `twin` 自动替换时才从群组级联移除成员与空组.
+
+---
 
 ## 2. Twin 配对推导与顶层会话边界
 
-- **模型与档位自动映射**: `twin spawn` 未显式指定 `--model` 时, 实时读取调用方当前模型与思考强度, 按 `config.toml` 推导互补宿主的配对模型与档位; 若调用方模型不在映射表中则明确报错要求传 `--model`, 绝不静默瞎猜.
-- **仅限顶层会话结对**: 宿主内置原生 sub-agent (如 Codex `canAcceptDirectInput = false` / `parentThreadId != null`, 或 AGY `rootConversationId != id`) 不允许绑定 `twin`; 需要可结对的子任务时, 由编排者通过 `a2a spawn` 创建顶层会话后再分配 `twin`.
-- **两阶段无竞态孵化**: 先在宿主创建空闲会话并将 `twin` / `name` 写入 `state.json`, 再投递首条任务消息, 确保新会话首轮被唤醒执行 `a2a whoami` 或 `a2a send --to twin` 时关系已就绪.
+- **双向模型与有向档位映射**: `config.toml` 用单表 `[models]` 生成 AGY <-> Codex 双向唯一模型映射, 用 `[agy_to_codex]` 与 `[codex_to_agy]` 两张有向表表达思考档位映射 (允许 Codex 多档位多对一映射至 AGY `high`). 未传 `--model` 时实时读取调用方当前模型, 未命中配对表直接报错提示显式传 `--model`, 绝不静默套用兜底模型.
+- **仅限顶层会话结对**: 宿主内置原生 sub-agent (Codex `parentThreadId != null` 或 `canAcceptDirectInput == false`; AGY `parentConversationId` 存在或 `rootConversationId != id`) 无法保证稳定的外部直投契约, 系统在 `twin spawn` 与 `twin bind` 时对双方均做前置拦截; 需要可结对的子任务时, 统一由编排者通过 `a2a spawn` 创建顶层会话再绑定 `twin`.
+- **逐收件人 `twin: true` 标记**: 同一封群发/抄送消息中, `[a2a]` 信封头的 `"twin": true` 按每个实际目标端点单独判定, 防止抄送第三方时误导非伙伴收件人.
 
-## 3. 归档防诈尸与双 Idle 连坐归档
+---
 
-- **宿主单边归档感知**: 适配器显式识别宿主侧已归档状态 (AGY `annotations.archived == true`, Codex rollout 路径位于 `archived_sessions/`). 向已归档会话 `send` 直接报错拒绝, 防止 `thread/resume` 意外诈尸; 若旧 `twin` 已在宿主归档或消失, 重新 `twin spawn` 可直接覆盖失效指针.
-- **连坐归档与单独遣散**: `a2a archive <target>` 默认将目标及其 `twin` 视为原子整体, 必须双方均非 `active` (除非 `--force`) 且不包含调用方自身才执行归档并解绑; 主 Agent 在任务收尾时可通过 `a2a twin archive` 单独归档已 `idle` 的拍档.
+## 3. 锁序, 防诈尸与"整批准入, 逐端回执"归档
+
+- **死锁免疫的固定锁序**: 守护进程统一管理全局 `write_lock` 与按端点索引的 `endpoint_locks` (适配器内部不自持锁). 任何需同时持有多把锁的操作严格遵循 `write_lock -> sorted(endpoint_locks)` 顺序; `spawn` 在 `state.json` 提交后先拿新端点锁再释放 `write_lock` 完成首投交接; 进程间通过 `state.lock` 与 `<socket>.lock` 双 `flock` 隔离.
+- **宿主单边归档防诈尸**:
+  - Codex 会话在 TUI 归档后 `thread/read` 仍可能返回 `notLoaded`, 但 `thread.path` 位于 `archived_sessions/` (或 `archived == true`); AGY 归档后返回 `annotations.archived == true`.
+  - 适配器优先将其识别为 `archived`, `deliver` 遇到 `archived` 立即拒绝, 严禁调用 `thread/resume` 将已归档会话诈尸唤醒.
+  - 仅宿主确证目标不存在 (AGY `GetConversation` 返回 `not_found`, Codex 返回 `thread not found`) 才记为 `missing`; 超时, 鉴权失败或新建空会话的 `no rollout found` 一律记为 `unavailable`, 绝不误触发 `gc` 或自动替换.
+- **整批准入, 按实清理的归档**: 双宿主间不存在跨进程分布式事务. `archive` 在持齐全部目标会话锁后先做整批 `probe` 准入 (任一端 `active`/`unavailable` 则整批零副作用拒绝; `--force` 仅放宽 `active`, 绝不绕过调用方自锁与 `unavailable`), 准入通过后再逐端执行归档, 最终仅对确证归档成功的端点清理 `Registry` 指针并诚实返回逐端回执.

@@ -1,0 +1,211 @@
+"""a2a 命令行入口."""
+
+import argparse
+from functools import partial
+import json
+import sys
+import time
+
+from .client import A2AError, Client
+from .identity import HARNESSES
+
+
+def _spawn_options(parser, twin=False):
+    parser.add_argument("--harness", choices=HARNESSES, required=not twin)
+    parser.add_argument("-m", "--message", dest="prompt", help="首条消息, - 表示 stdin")
+    for option in ("model", "effort", "name", "cwd"):
+        parser.add_argument("--" + option)
+    if twin:
+        parser.add_argument("--replace", action="store_true")
+    else:
+        parser.add_argument("--twin", dest="as_twin", action="store_true")
+        parser.add_argument("--replace-twin", action="store_true")
+
+
+def _parser():
+    # 各级子命令共享全局参数, 未传入的选项不覆盖上一级已解析的值.
+    common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    common.add_argument("--socket")
+    common.add_argument("--as", dest="caller", metavar="ENDPOINT")
+    common.add_argument("--json", action="store_true")
+    make_parser = partial(argparse.ArgumentParser, parents=[common])
+    parser = make_parser(prog="a2a", description="本机多宿主 Agent 协作")
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=make_parser)
+    who = commands.add_parser("whoami", help="查看身份")
+    who.add_argument("--local", action="store_true")
+    who.add_argument("--endpoint", action="store_true")
+
+    name = commands.add_parser("name", help="查询或设置名字")
+    name.add_argument("--raw", action="store_true")
+    names = name.add_subparsers(dest="action", parser_class=make_parser)
+    get = names.add_parser("get")
+    get.add_argument("target", nargs="?", default="self")
+    get.add_argument("--raw", action="store_true", default=argparse.SUPPRESS)
+    put = names.add_parser("set")
+    put.add_argument("handle")
+    put.add_argument("target", nargs="?")
+    put.add_argument("--force", action="store_true")
+    names.add_parser("rm").add_argument("target", nargs="?")
+
+    twin = commands.add_parser("twin", help="查看或管理结对")
+    twin.add_argument("--endpoint", action="store_true")
+    twins = twin.add_subparsers(dest="action", parser_class=make_parser)
+    _spawn_options(twins.add_parser("spawn"), twin=True)
+    bind = twins.add_parser("bind")
+    bind.add_argument("target")
+    bind.add_argument("--replace", action="store_true")
+    twins.add_parser("unbind")
+    twins.add_parser("archive").add_argument("--force", action="store_true")
+
+    group = commands.add_parser("group", help="管理群组").add_subparsers(dest="action", parser_class=make_parser)
+    group.add_parser("ls")
+    put = group.add_parser("set")
+    put.add_argument("group_id")
+    put.add_argument("members", nargs="+")
+    group.add_parser("rm").add_argument("group_id")
+
+    _spawn_options(commands.add_parser("spawn", help="创建顶层会话"))
+    send = commands.add_parser("send", help="投递消息, 缺省唤醒自身")
+    send.add_argument("-t", "--to", action="extend", nargs="+")
+    send.add_argument("--cc", action="extend", nargs="+")
+    send.add_argument("-m", "--message", required=True)
+    commands.add_parser("resolve", help="将选择器解析为物理端点").add_argument("selector")
+    commands.add_parser("status", help="查看实时状态").add_argument("targets", nargs="*")
+    commands.add_parser("models", help="查看模型和配对表").add_argument("--harness", choices=HARNESSES)
+    archive = commands.add_parser("archive", help="归档会话, 默认包含伙伴")
+    archive.add_argument("targets", nargs="+")
+    archive.add_argument("--force", action="store_true")
+    archive.add_argument("--alone", action="store_true")
+    commands.add_parser("gc", help="清理失效关系")
+    commands.add_parser("agy-sync", help="刷新 AGY 凭证").add_argument("--interval", type=float)
+    return parser
+
+
+def _message(value):
+    return sys.stdin.read() if value == "-" else value
+
+
+def _execute(c, a):
+    match a.command:
+        case "whoami":
+            info = c.whoami(local_only=a.local or a.endpoint)
+            return info["endpoint"] if a.endpoint else info
+        case "name":
+            if a.action == "set":
+                return c.set_name(a.handle, a.target, force=a.force)
+            if a.action == "rm":
+                return c.remove_name(a.target)
+            return c.get_name(a.target) if a.action == "get" else c.my_name()
+        case "group":
+            if a.action == "set":
+                return c.set_group(a.group_id, a.members)
+            if a.action == "rm":
+                return c.remove_group(a.group_id)
+            return c.groups()
+        case "twin" if a.action != "spawn":
+            if a.action == "bind":
+                return c.bind_twin(a.target, replace=a.replace)
+            if a.action == "unbind":
+                return c.unbind_twin()
+            if a.action == "archive":
+                return c.archive_twin(force=a.force)
+            return c.twin_endpoint() if a.endpoint else c.my_twin()
+        case "spawn" | "twin":
+            options = dict(harness=a.harness, prompt=_message(a.prompt), model=a.model,
+                           effort=a.effort, cwd=a.cwd, name=a.name)
+            if a.command == "twin":
+                return c.spawn_twin(**options, replace=a.replace)
+            return c.spawn(**options, as_twin=a.as_twin, replace_twin=a.replace_twin)
+        case "send":
+            return c.send(_message(a.message), to=a.to, cc=a.cc)
+        case "resolve":
+            return c.resolve(a.selector)
+        case "archive":
+            return c.archive(*a.targets, force=a.force, alone=a.alone)
+        case "status":
+            return c.status(*a.targets)
+        case "models":
+            return c.models(harness=a.harness)
+        case "gc":
+            return c.gc()
+        case "agy-sync":
+            if a.interval is None:
+                return c.sync_agy_credentials()
+            if a.interval <= 0:
+                raise ValueError("--interval 必须大于 0")
+            while True:
+                c.sync_agy_credentials()
+                time.sleep(a.interval)
+
+
+def _print_status(result):
+    names = {ep: name for name, ep in result["names"].items()}
+    if not result["sessions"]:
+        print("无")
+        return
+    for ep, row in result["sessions"].items():
+        fields = [ep, names.get(ep), row["status"], row.get("model"), row.get("effort")]
+        summary = row.get("reason") or row.get("replyError") or row.get("lastReply") or row.get("title")
+        if summary:
+            line = " ".join(summary.split())
+            fields.append(line if len(line) <= 80 else line[:77] + "...")
+        print("  ".join(field for field in fields if field))
+    for a, b in result["twins"]:
+        print("twin", a, "<->", b)
+    for group, members in result["groups"].items():
+        print("@" + group, *members)
+
+
+def _print(result, batch):
+    if result is None or (isinstance(result, dict) and all(v is None for v in result.values())):
+        print("无")
+    elif isinstance(result, str):
+        print(result)
+    elif isinstance(result, list):
+        print(*result, sep="\n")
+    elif batch:
+        for endpoint, row in result["receipts"].items():
+            print(endpoint, row["status"], *(row[k] for k in ("route", "turnId", "reason") if k in row))
+        if "registryError" in result:
+            print(result["registryError"], file=sys.stderr)
+    else:
+        for key, value in result.items():
+            if value is not None:
+                text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                print(key, text)
+
+
+def main(argv=None):
+    parser = _parser()
+    a = parser.parse_args(argv, namespace=argparse.Namespace(socket=None, caller=None, json=False))
+    raw = getattr(a, "raw", False) or getattr(a, "endpoint", False)
+    if raw and (a.json or getattr(a, "action", None) not in (None, "get")):
+        parser.error("裸值输出仅支持查询, 且不能与 --json 同用")
+    try:
+        result = _execute(Client(a.socket, a.caller), a)
+    except (A2AError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if raw and result is None:
+        return 1
+    # group 的键名由用户指定, 不能用 status 或 receipts 等字段推断响应类型.
+    batch = a.command in ("archive", "send") or (a.command == "twin" and a.action == "archive")
+    spawn = a.command == "spawn" or (a.command == "twin" and a.action == "spawn")
+    if a.json:
+        print(json.dumps(result, ensure_ascii=False))
+    elif a.command == "status":
+        _print_status(result)
+    else:
+        _print(result, batch)
+    if spawn:
+        if "delivery" in result and result["delivery"]["status"] != "accepted":
+            print("会话已创建, 请先核查首条投递, 不要重复 spawn", file=sys.stderr)
+            return 1
+        return int(result["status"] != "accepted")
+    if batch:
+        return int("registryError" in result or any(r["status"] != "accepted" for r in result["receipts"].values()))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
