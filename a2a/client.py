@@ -139,6 +139,19 @@ class AsyncClient:
     async def gc(self) -> dict:
         return await self._request("gc")
 
+    async def set_alarm(self, *, every: str | None = None, count: int | None = None,
+                        until: str | None = None, delay: str | None = None, at: str | None = None,
+                        message: str | None = None, to: str | Endpoint | None = None) -> dict:
+        return await self._request("alarm/set", to=None if to is None else str(to), body=message,
+                                   every=every, count=count, until=until, delay=delay, at=at)
+
+    async def alarms(self, *, to: str | Endpoint | None = None, all: bool = False) -> list[dict]:
+        return await self._request("alarms", to=None if to is None else str(to), all=all)
+
+    async def cancel_alarm(self, *ids: str, to: str | Endpoint | None = None, all: bool = False) -> dict:
+        return await self._request("alarm/cancel", ids=list(ids),
+                                   to=None if to is None else str(to), all=all)
+
     async def sync_agy_credentials(self, *, address: str | None = None, csrf_token: str | None = None,
                                    agentapi_exe: str | None = None) -> dict:
         return await self._request("agy-sync", **self._credentials(address, csrf_token, agentapi_exe))
@@ -179,4 +192,7 @@ class Client:
     models = _sync(AsyncClient.models)
     archive = _sync(AsyncClient.archive)
     gc = _sync(AsyncClient.gc)
+    set_alarm = _sync(AsyncClient.set_alarm)
+    alarms = _sync(AsyncClient.alarms)
+    cancel_alarm = _sync(AsyncClient.cancel_alarm)
     sync_agy_credentials = _sync(AsyncClient.sync_agy_credentials)

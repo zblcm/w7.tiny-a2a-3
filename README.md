@@ -16,6 +16,7 @@
 - **运行时状态目录**: `${A2A_STATE_DIR:-${XDG_STATE_HOME:-~/.local/state}/tiny-a2a-3}` (`0700`)
   - `a2a.sock`: 本地 `0600` HTTP+JSON 守护套接字 (可由 `--socket` 或 `A2A_SOCKET` 覆盖).
   - `state.json`: 原子持久化 `names`, `groups` 与 `twins` 纯指针表.
+  - `alarms.json`: 原子持久化尚未完结的单次与有界周期唤醒 (`a2a alarm`).
   - `agy-runtime.json`: 动态缓存 AGY `ConversationService` 地址与 CSRF 凭证 (AGY 终端调用 `a2a` 时自动顺带刷新).
   - `state.lock` / `a2a.sock.lock`: 进程级 `flock`, 防止双写或端口抢占.
 - **热加载配对配置**: `${A2A_CONFIG:-${XDG_CONFIG_HOME:-~/.config}/tiny-a2a-3/config.toml}`
@@ -46,10 +47,10 @@ persistent = "high"
 
 ```bash
 # 在 release/ 下启动本地守护服务 (可交由 systemd --user 常驻):
-pixi run --manifest-path /home/tinynight/projects/projects_self/tiny-a2a-3/release/pixi.toml daemon
+pixi run --manifest-path /home/chengming/work/projects_self/tiny-a2a-3/release/pixi.toml daemon
 
 # 日常在 main/ 开发测试通过后, 快进同步至 release/:
-git -C /home/tinynight/projects/projects_self/tiny-a2a-3/release merge --ff-only main
+git -C /home/chengming/work/projects_self/tiny-a2a-3/release merge --ff-only main
 ```
 
 ---
@@ -84,6 +85,12 @@ a2a gc
 
 # 省略 --to 与 --cc 时默认发给当前会话自身 (常用于长任务后台脚本结束时自我唤醒):
 a2a send -m "后台批处理已结束, 请检查输出产物."
+
+# 双宿主通用的单次延时与有界周期唤醒 (默认唤醒当前会话自身, 归档自动级联清理):
+a2a alarm set --in 15m -m "检查构建产物"
+a2a alarm set --every 30m --count 12 -m "巡检远端训练进度"
+a2a alarm ls
+a2a alarm cancel --all
 ```
 
 ---

@@ -64,7 +64,7 @@ def default_socket_path(state_dir: Path | None = None) -> Path:
     return Path(os.getenv("A2A_SOCKET") or (state_dir or default_state_dir()) / "a2a.sock").expanduser()
 
 
-def format_envelope(body, *, sender, name, twin, recipient, to, cc):
+def format_envelope(body, *, sender, name, twin, recipient, to, cc, alarm=None):
     # 同一批消息共享收件人列表, 只有真正的伙伴能收到 twin 标志.
     header = {"from": sender, "to": to}
     if name:
@@ -73,4 +73,6 @@ def format_envelope(body, *, sender, name, twin, recipient, to, cc):
         header["twin"] = True
     if cc:
         header["cc"] = cc
+    if alarm is not None:
+        header["alarm"] = alarm
     return f"[a2a]\n{json.dumps(header, ensure_ascii=False)}\n\n{body}"

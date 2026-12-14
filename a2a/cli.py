@@ -77,6 +77,27 @@ def _parser():
     archive.add_argument("--force", action="store_true")
     archive.add_argument("--alone", action="store_true")
     commands.add_parser("gc", help="清理失效关系")
+
+    alarm = commands.add_parser("alarm", help="定时与有界周期唤醒")
+    alarm.add_argument("--all", dest="all_alarms", action="store_true")
+    alarm.add_argument("-t", "--to", dest="target")
+    alarms = alarm.add_subparsers(dest="action", parser_class=make_parser)
+    ls = alarms.add_parser("ls", help="查看活跃闹钟")
+    ls.add_argument("--all", dest="all_alarms", action="store_true", default=argparse.SUPPRESS)
+    ls.add_argument("-t", "--to", dest="target", default=argparse.SUPPRESS)
+    put = alarms.add_parser("set", help="设置单次 (--in/--at) 或有界周期 (--every) 唤醒")
+    put.add_argument("-t", "--to", dest="target", default=argparse.SUPPRESS)
+    put.add_argument("--every", help="周期间隔, 如 30m, 2h")
+    put.add_argument("--count", type=int, help="最大成功触发次数")
+    put.add_argument("--until", help="带时区的 ISO 8601 截止时间")
+    put.add_argument("--in", dest="delay", help="单次延时, 如 15m, 10s")
+    put.add_argument("--at", help="单次触发的带时区 ISO 8601 时间")
+    put.add_argument("-m", "--message", help="唤醒正文, - 表示 stdin")
+    cancel = alarms.add_parser("cancel", help="按 ID 或 --all 取消闹钟")
+    cancel.add_argument("ids", nargs="*")
+    cancel.add_argument("--all", dest="all_alarms", action="store_true", default=argparse.SUPPRESS)
+    cancel.add_argument("-t", "--to", dest="target", default=argparse.SUPPRESS)
+
     commands.add_parser("agy-sync", help="刷新 AGY 凭证").add_argument("--interval", type=float)
     return parser
 
@@ -128,6 +149,14 @@ def _execute(c, a):
             return c.models(harness=a.harness)
         case "gc":
             return c.gc()
+        case "alarm":
+            if a.action == "set":
+                body = None if a.message is None else _message(a.message)
+                return c.set_alarm(every=a.every, count=a.count, until=a.until,
+                                   delay=a.delay, at=a.at, message=body, to=a.target)
+            if a.action == "cancel":
+                return c.cancel_alarm(*a.ids, to=a.target, all=a.all_alarms)
+            return c.alarms(to=a.target, all=a.all_alarms)
         case "agy-sync":
             if a.interval is None:
                 return c.sync_agy_credentials()
@@ -154,6 +183,23 @@ def _print_status(result):
         print("twin", a, "<->", b)
     for group, members in result["groups"].items():
         print("@" + group, *members)
+
+
+def _print_alarms(rows):
+    if not rows:
+        print("无")
+        return
+    for row in rows:
+        mode = f"every={row['everyText']}" if row["everyText"] else "once"
+        fired = f"{row['fired']}/{row['count']}" if row["count"] is not None else str(row["fired"])
+        fields = [row["id"], row["target"], mode, f"fired={fired}", f"next={row['nextAt']}"]
+        if row["everyText"] and row["until"]:
+            fields.append(f"until={row['until']}")
+        line = " ".join(row["body"].split())
+        fields.append(line if len(line) <= 60 else line[:57] + "...")
+        if row["lastError"]:
+            fields.append(f"error={row['lastError']}")
+        print("  ".join(fields))
 
 
 def _print(result, batch):
@@ -195,6 +241,8 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False))
     elif a.command == "status":
         _print_status(result)
+    elif a.command == "alarm" and a.action in (None, "ls"):
+        _print_alarms(result)
     else:
         _print(result, batch)
     if spawn:

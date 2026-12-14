@@ -10,12 +10,14 @@ import os
 from pathlib import Path
 import signal
 import socket
+import time
 from urllib.parse import unquote
 from weakref import WeakValueDictionary
 
 from aiohttp import web
 
 from .agy import FIXED_MODELS, AgyAdapter
+from .alarm import AlarmStore, build_alarm, iso_time
 from .codex import CodexAdapter
 from .config import PairingConfig, default_config_path
 from .identity import HARNESSES, Endpoint, default_socket_path, default_state_dir, format_envelope
@@ -38,10 +40,13 @@ def _text(value, label):
 
 
 class Service:
-    def __init__(self, registry, adapters, config_path):
+    def __init__(self, registry, adapters, config_path, alarms=None, *, clock=time.time):
         self.registry = registry
         self.adapters = adapters
         self.config_path = config_path
+        self.alarms = alarms if alarms is not None else AlarmStore(registry.path.with_name("alarms.json"))
+        self.clock = clock
+        self.alarm_wake = asyncio.Event()
         self.write_lock = asyncio.Lock()
         self.endpoint_locks = WeakValueDictionary()
 
@@ -51,6 +56,11 @@ class Service:
     def commit(self, draft):
         draft.save()
         self.registry = draft
+
+    def commit_alarms(self, draft):
+        draft.save()
+        self.alarms = draft
+        self.alarm_wake.set()
 
     def host(self, endpoint):
         ep = Endpoint.parse(endpoint)
@@ -140,16 +150,20 @@ class Service:
         async with self.write_lock:
             draft = self.registry.draft()
             rows = await self.probes(draft.endpoints())
-            removed = [draft.forget(e) for e, r in rows.items() if r["status"] in _DEAD]
+            dead = [e for e, r in rows.items() if r["status"] in _DEAD]
+            removed = [draft.forget(e) for e in dead]
             if removed:
                 self.commit(draft)
+            alarms_draft = self.alarms.draft()
+            if alarms_draft.purge_endpoints(dead):
+                self.commit_alarms(alarms_draft)
             return {"removed": removed, "unavailable": {e: r for e, r in rows.items()
                                                         if r["status"] == "unavailable"}}
 
-    async def _deliver(self, reg, caller, endpoint, body, to, cc, deadline):
+    async def _deliver(self, reg, caller, endpoint, body, to, cc, deadline, *, alarm=None):
         # 已持有目标锁. 所有信封字段取自发送时的同一份关系快照.
         text = format_envelope(body, sender=caller, name=reg.name_of(caller), twin=reg.twins.get(caller),
-                               recipient=endpoint, to=to, cc=cc)
+                               recipient=endpoint, to=to, cc=cc, alarm=alarm)
         adapter, tid = self.host(endpoint)
         return await adapter.deliver(tid, text, deadline)
 
@@ -298,14 +312,121 @@ class Service:
             # 两个宿主无法联合回滚. 按已确认的结果一次性清理, 失败端留给后续 gc.
             results = await asyncio.gather(*(execute(e) for e in endpoints))
             receipts = dict(zip(endpoints, results, strict=True))
+            accepted = [e for e, r in receipts.items() if r["status"] == "accepted"]
             draft = reg.draft()
-            removed = [draft.forget(e) for e, r in receipts.items() if r["status"] == "accepted"]
-            if removed:
-                try:
+            removed = [draft.forget(e) for e in accepted]
+            alarms_draft = self.alarms.draft()
+            purged = alarms_draft.purge_endpoints(accepted)
+            try:
+                if removed:
                     self.commit(draft)
-                except OSError as exc:
-                    return {"receipts": receipts, "registryError": f"归档后清理失败: {exc}"}
+                if purged:
+                    self.commit_alarms(alarms_draft)
+            except OSError as exc:
+                return {"receipts": receipts, "registryError": f"归档后清理失败: {exc}"}
             return {"receipts": receipts, "removed": removed}
+
+    async def set_alarm(self, caller, to=None, body=None, every=None, count=None,
+                        until=None, delay=None, at=None):
+        async with self.write_lock:
+            target = self.registry.one("self" if to is None else to, caller)
+            item = build_alarm(target=target, creator=caller, body=body, every=every,
+                               count=count, until=until, delay=delay, at=at, now=self.clock())
+            row = await self.probe(target)
+            if row["status"] not in _LIVE or row.get("canAcceptDirectInput") is False:
+                raise ValueError(f"{target} 当前无法接收唤醒: {row['status']} {row.get('reason', '')}".strip())
+            draft = self.alarms.draft()
+            view = draft.add(item)
+            self.commit_alarms(draft)
+            return view
+
+    async def list_alarms(self, caller, to=None, all=False):
+        if all and to is not None:
+            raise ValueError("--all 不能与指定目标同用")
+        if all or (to is None and caller is None):
+            target = None
+        else:
+            target = self.registry.one("self" if to is None else to, caller)
+        return self.alarms.list_views(target)
+
+    async def cancel_alarm(self, caller, ids=None, to=None, all=False):
+        if ids is not None and (not isinstance(ids, list) or any(not isinstance(i, str) or not i for i in ids)):
+            raise ValueError("ids 必须是非空字符串列表")
+        if all:
+            if ids:
+                raise ValueError("--all 不能与具体 alarm ID 同用")
+            target = None if (to is None and caller is None) else self.registry.one("self" if to is None else to, caller)
+        elif to is not None:
+            raise ValueError("按目标取消需要显式传入 --all")
+        async with self.write_lock:
+            draft = self.alarms.draft()
+            cancelled = draft.cancel_target(target) if all else draft.cancel_ids(ids or [])
+            if cancelled:
+                self.commit_alarms(draft)
+            return {"cancelled": cancelled}
+
+    async def _fire_due_alarm(self, item):
+        target = item["target"]
+        reg = self.registry
+        meta = {"id": item["id"], "seq": item["fired"] + 1, "firedAt": iso_time(self.clock())}
+        if item["count"] is not None:
+            meta["count"] = item["count"]
+        if item["until"] is not None:
+            meta["until"] = item["until"]
+        deadline = asyncio.get_running_loop().time() + 5
+        lock = self.lock(target)
+        dead = False
+        try:
+            async with asyncio.timeout_at(deadline):
+                await lock.acquire()
+        except TimeoutError:
+            receipt = {"status": "failed", "reason": "等待会话锁超时"}
+        else:
+            try:
+                receipt = await self._deliver(
+                    reg, item["creator"], target, item["body"], [target], [], deadline, alarm=meta)
+                if receipt["status"] != "accepted":
+                    dead = (await self.probe(target))["status"] in _DEAD
+            finally:
+                lock.release()
+
+        # 先释放会话锁再拿 write_lock, 并优先推进内存态以防磁盘异常时同周期死循环重发.
+        async with self.write_lock:
+            if item["id"] not in self.alarms.items:
+                return
+            draft = self.alarms.draft()
+            if dead:
+                draft.purge_endpoints([target])
+            else:
+                draft.complete_delivery(
+                    item["id"], accepted=receipt["status"] == "accepted",
+                    now=self.clock(), error=receipt.get("reason") or receipt["status"])
+            self.alarms = draft
+            self.alarm_wake.set()
+            try:
+                draft.save()
+            except OSError:
+                pass
+
+    async def run_alarms(self):
+        while True:
+            self.alarm_wake.clear()
+            items = list(self.alarms.items.values())
+            if not items:
+                await self.alarm_wake.wait()
+                continue
+            now = self.clock()
+            due = [a for a in sorted(items, key=lambda r: (r["nextFireAt"], r["id"])) if a["nextFireAt"] <= now]
+            if due:
+                for item in due:
+                    if item["id"] in self.alarms.items:
+                        await self._fire_due_alarm(item)
+                continue
+            delay = min(a["nextFireAt"] for a in items) - now
+            try:
+                await asyncio.wait_for(self.alarm_wake.wait(), timeout=delay)
+            except TimeoutError:
+                pass
 
 
 def create_app(service):
@@ -330,7 +451,7 @@ def create_app(service):
                 if operation == service.spawn and "cwd" not in params:
                     params["cwd"] = unquote(request.headers.get("X-A2A-Cwd", ""))
                 # 在 HTTP 边界拦截多余参数及伪布尔值, 避免字符串 "false" 开启 force.
-                for key in ("force", "alone", "replace", "as_twin", "replace_twin", "twin_only", "inspect"):
+                for key in ("force", "alone", "replace", "as_twin", "replace_twin", "twin_only", "inspect", "all"):
                     if key in params and type(params[key]) is not bool:
                         raise ValueError(f"{key} 必须是布尔值")
                 try:
@@ -352,6 +473,7 @@ def create_app(service):
         "name/get": service.get_name, "name/set": service.set_name, "name/rm": service.remove_name,
         "group/set": service.set_group, "group/rm": service.remove_group,
         "twin/bind": service.bind, "twin/unbind": service.unbind,
+        "alarms": service.list_alarms, "alarm/set": service.set_alarm, "alarm/cancel": service.cancel_alarm,
     }.items():
         app.router.add_post("/v1/" + path, handler(operation))
     app.router.add_post("/local/harnesses/agy", handler(service.sync))
@@ -369,16 +491,19 @@ def _exclusive(path):
 
 
 @asynccontextmanager
-async def serve(state_dir, socket_path, *, adapters=None, config_path=None):
+async def serve(state_dir, socket_path, *, adapters=None, config_path=None, clock=time.time):
     state_dir, path = Path(state_dir), Path(socket_path)
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # 分别锁数据目录和 socket, 显式覆盖其中一个仍能防止双写或抢占.
     with _exclusive(state_dir / "state.lock"), _exclusive(str(path) + ".lock"):
         reg = Registry(state_dir / "state.json")
+        alarms = AlarmStore(state_dir / "alarms.json")
+        if alarms.recover_after_restart(clock()):
+            alarms.save()
         if adapters is None:
             adapters = {"codex": CodexAdapter(), "agy": AgyAdapter(state_dir / "agy-runtime.json")}
-        service = Service(reg, adapters, config_path or default_config_path())
+        service = Service(reg, adapters, config_path or default_config_path(), alarms, clock=clock)
         if path.is_socket():
             with socket.socket(socket.AF_UNIX) as probe:
                 probe.settimeout(1)
@@ -397,6 +522,16 @@ async def serve(state_dir, socket_path, *, adapters=None, config_path=None):
             await runner.setup()
             cleanup.push_async_callback(runner.cleanup)
             await web.SockSite(runner, sock).start()
+            scheduler = asyncio.create_task(service.run_alarms())
+
+            async def stop_scheduler():
+                scheduler.cancel()
+                try:
+                    await scheduler
+                except asyncio.CancelledError:
+                    pass
+
+            cleanup.push_async_callback(stop_scheduler)
             yield service
 
 

@@ -29,4 +29,11 @@
   - Codex 会话在 TUI 归档后 `thread/read` 仍可能返回 `notLoaded`, 但 `thread.path` 位于 `archived_sessions/` (或 `archived == true`); AGY 归档后返回 `annotations.archived == true`.
   - 适配器优先将其识别为 `archived`, `deliver` 遇到 `archived` 立即拒绝, 严禁调用 `thread/resume` 将已归档会话诈尸唤醒.
   - 仅宿主确证目标不存在 (AGY `GetConversation` 返回 `not_found`, Codex 返回 `thread not found`) 才记为 `missing`; 超时, 鉴权失败或新建空会话的 `no rollout found` 一律记为 `unavailable`, 绝不误触发 `gc` 或自动替换.
-- **整批准入, 按实清理的归档**: 双宿主间不存在跨进程分布式事务. `archive` 在持齐全部目标会话锁后先做整批 `probe` 准入 (任一端 `active`/`unavailable` 则整批零副作用拒绝; `--force` 仅放宽 `active`, 绝不绕过调用方自锁与 `unavailable`), 准入通过后再逐端执行归档, 最终仅对确证归档成功的端点清理 `Registry` 指针并诚实返回逐端回执.
+- **整批准入, 按实清理的归档**: 双宿主间不存在跨进程分布式事务. `archive` 在持齐全部目标会话锁后先做整批 `probe` 准入 (任一端 `active`/`unavailable` 则整批零副作用拒绝; `--force` 仅放宽 `active`, 绝不绕过调用方自锁与 `unavailable`), 准入通过后再逐端执行归档, 最终仅对确证归档成功的端点清理 `Registry` 指针与活跃 `AlarmStore` 条目并诚实返回逐端回执.
+
+---
+
+## 4. 事件驱动有界唤醒 (`a2a alarm`)
+
+- **零轮询与有界约束**: `a2ad` 在单协程内按最近一次 `nextFireAt` 事件睡眠唤醒 (`asyncio.Event`), 无闹钟时完全挂起不唤醒; 周期模式 (`--every`) 强制要求 `--count` 或 `--until` 上界, 从源头杜绝无界僵尸定时器.
+- **锁序与防诈尸**: `alarm set` 前置实时 `probe` 校验目标存活且可直投; 到点触发时先持目标 `endpoint_lock` 投递并在释放会话锁后再拿 `write_lock` 更新 `alarms.json`, 严格服从全局锁序; 若目标在宿主侧已被归档/删除或经 `archive` / `gc` 清理, 自动联动清除对应闹钟, 绝不诈尸唤醒. 重启恢复遵循 `Persistent=no`, 跳过停机期间错过的历史周期点而不积压轰炸.

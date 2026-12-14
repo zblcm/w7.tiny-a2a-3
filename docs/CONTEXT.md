@@ -23,6 +23,7 @@ AgyAdapter  CodexAdapter
 | [a2a/identity.py](../a2a/identity.py) | `Endpoint` (`<harness>:<thread_id>`) 校验, 终端环境变量自动探测 (`current_endpoint`), `self`/`twin` 保留词检查与逐收件人 `[a2a]` 信封格式化 (`format_envelope`). |
 | [a2a/config.py](../a2a/config.py) | 按请求热加载 `config.toml` (`PairingConfig`), 校验双向模型唯一性并执行模型与 `effort` 推导 (`infer`). |
 | [a2a/registry.py](../a2a/registry.py) | `state.json` 纯指针表 (`Registry`): 基于 `draft()` 不可变副本与 `atomic_json` (`NamedTemporaryFile` + `fsync` + `os.replace`) 维护 `names`, `groups`, `twins` 及选择器解析 (`resolve` / `one` / `expand`). |
+| [a2a/alarm.py](../a2a/alarm.py) | `alarms.json` 唤醒状态存储 (`AlarmStore`) 与时间解析: 维护单次 (`--in` / `--at`) 及有界周期 (`--every` + `--count` / `--until`) 闹钟快照与重启 `Persistent=no` 推进. |
 | [a2a/agy.py](../a2a/agy.py) | `AgyAdapter`: 对接 AGY `ConversationService` Connect RPC (探测 `runState` / `archived` / `isSubagent`, 匹配 `projectId` 创建空会话, 设归档), 逆序分块读取 `transcript.jsonl` 提取模型与最新回复, 调用干净环境 `agentapi send-message` 投递. |
 | [a2a/codex.py](../a2a/codex.py) | `CodexAdapter`: 自动发现并连接 `codex app-server` Unix WS, 实现 `thread/start` + `thread/name/set` 物化, `archived_sessions` 防诈尸识别, `notLoaded` 恢复与 `start`/`steer` 投递, 按需分页提取 `lastReply` 及 `force` 中断归档. |
 | [a2a/daemon.py](../a2a/daemon.py) | `Service` 与 Unix HTTP 路由 (`create_app` / `serve`): 维护 `state.lock` + `socket.lock` 双进程锁, 全局结构写锁 `write_lock` 与按端点索引的 `endpoint_locks`, 编排两阶段孵化锁交接, 并发投递, 整批准入归档与失效指针 `gc`. |
@@ -36,7 +37,7 @@ AgyAdapter  CodexAdapter
 ## 2. 本地 Unix HTTP 路由与三条关键流转路径
 
 - **只读接口**: `GET /v1/whoami`, `GET /v1/twin` (`?inspect=true|false`), `GET /v1/groups`, `GET /v1/models` (`?harness=...`).
-- **动作与变更接口**: `POST /v1/resolve`, `POST /v1/status`, `POST /v1/send`, `POST /v1/spawn`, `POST /v1/archive`, `POST /v1/gc`, `POST /v1/name/{get,set,rm}`, `POST /v1/group/{set,rm}`, `POST /v1/twin/{bind,unbind}` 以及凭证刷新 `POST /local/harnesses/agy`.
+- **动作与变更接口**: `POST /v1/resolve`, `POST /v1/status`, `POST /v1/send`, `POST /v1/spawn`, `POST /v1/archive`, `POST /v1/gc`, `POST /v1/name/{get,set,rm}`, `POST /v1/group/{set,rm}`, `POST /v1/twin/{bind,unbind}`, `POST /v1/{alarms,alarm/set,alarm/cancel}` 以及凭证刷新 `POST /local/harnesses/agy`.
 
 1. **零竞态孵化与首投锁交接 (`POST /v1/spawn`)**:
    - 在 `write_lock` 内校验调用方顶层状态, 旧 `twin` 活性 (若旧 `twin` 已在宿主 `archived`/`missing` 则自动回收失效指针), 模型配对规则与 `name` 冲突; 调适配器创建空会话并复核后原子落盘 `state.json`.
