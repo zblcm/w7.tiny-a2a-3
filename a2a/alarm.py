@@ -64,6 +64,7 @@ def alarm_view(item: dict) -> dict:
         "target": item["target"],
         "creator": item["creator"],
         "body": item["body"],
+        "wild": item["wild"],
         "every": item["every"],
         "everyText": format_duration(item["every"]),
         "count": item["count"],
@@ -83,10 +84,12 @@ def _next_future(next_fire: float, every: float, now: float) -> float:
     return next_fire + steps * every
 
 
-def build_alarm(*, target: str, creator: str | None, body: str | None = None,
+def build_alarm(*, target: str, creator: str | None, body: str | None = None, wild: bool = False,
                 every: str | None = None, count: int | None = None, until: str | None = None,
                 delay: str | None = None, at: str | None = None, now: float | None = None) -> dict:
     Endpoint.parse(target)
+    if type(wild) is not bool:
+        raise ValueError("wild 必须是布尔值")
     if creator is not None:
         Endpoint.parse(creator)
     text = "定时唤醒" if body is None else body
@@ -132,6 +135,7 @@ def build_alarm(*, target: str, creator: str | None, body: str | None = None,
         "target": target,
         "creator": creator,
         "body": text,
+        "wild": wild,
         "every": interval,
         "count": max_count,
         "until": until_iso,
@@ -156,8 +160,12 @@ class AlarmStore:
                 or not isinstance(data["alarms"], list)):
             raise ValueError("alarms.json 格式或版本错误")
         for raw in data["alarms"]:
-            if not isinstance(raw, dict) or set(raw) != _KEYS:
+            if not isinstance(raw, dict) or set(raw) - {"wild"} != _KEYS:
                 raise ValueError("alarms.json 条目字段错误")
+            # 旧版 v1 条目均为普通闹钟.
+            raw = {"wild": False, **raw}
+            if type(raw["wild"]) is not bool:
+                raise ValueError("alarm wild 必须是布尔值")
             ident = raw["id"]
             if not isinstance(ident, str) or not re.fullmatch(r"[0-9a-f]{8,32}", ident) or ident in self.items:
                 raise ValueError(f"无效或重复的 alarm id: {ident!r}")

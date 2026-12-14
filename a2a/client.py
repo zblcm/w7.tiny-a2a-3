@@ -133,6 +133,11 @@ class AsyncClient:
     async def models(self, *, harness: str | None = None) -> dict:
         return await self._request("models", get=True, **({"harness": harness} if harness is not None else {}))
 
+    async def meter(self, *, refresh: bool = False) -> dict:
+        if type(refresh) is not bool:
+            raise ValueError("refresh 必须是布尔值")
+        return await self._request("meter", get=True, refresh="true" if refresh else "false")
+
     async def archive(self, *targets: str, force: bool = False, alone: bool = False) -> dict:
         return await self._request("archive", targets=_selectors(targets), force=force, alone=alone)
 
@@ -141,9 +146,9 @@ class AsyncClient:
 
     async def set_alarm(self, *, every: str | None = None, count: int | None = None,
                         until: str | None = None, delay: str | None = None, at: str | None = None,
-                        message: str | None = None, to: str | Endpoint | None = None) -> dict:
+                        message: str | None = None, to: str | Endpoint | None = None, wild: bool = False) -> dict:
         return await self._request("alarm/set", to=None if to is None else str(to), body=message,
-                                   every=every, count=count, until=until, delay=delay, at=at)
+                                   every=every, count=count, until=until, delay=delay, at=at, wild=wild)
 
     async def alarms(self, *, to: str | Endpoint | None = None, all: bool = False) -> list[dict]:
         return await self._request("alarms", to=None if to is None else str(to), all=all)
@@ -190,6 +195,7 @@ class Client:
     send = _sync(AsyncClient.send)
     status = _sync(AsyncClient.status)
     models = _sync(AsyncClient.models)
+    meter = _sync(AsyncClient.meter)
     archive = _sync(AsyncClient.archive)
     gc = _sync(AsyncClient.gc)
     set_alarm = _sync(AsyncClient.set_alarm)

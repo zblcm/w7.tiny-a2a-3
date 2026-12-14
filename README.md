@@ -80,15 +80,18 @@ a2a group set dev gemini-lead backend-1
 a2a send -t backend-1 --cc @dev -m "请同步最新进展."
 a2a status
 a2a models
+a2a meter
+a2a meter --refresh
 a2a archive backend-1
 a2a gc
 
 # 省略 --to 与 --cc 时默认发给当前会话自身 (常用于长任务后台脚本结束时自我唤醒):
 a2a send -m "后台批处理已结束, 请检查输出产物."
 
-# 双宿主通用的单次延时与有界周期唤醒 (默认唤醒当前会话自身, 归档自动级联清理):
+# 双宿主通用的单次延时与有界周期唤醒 (支持 --wild 自动注入目标宿主额度与安全线建议):
 a2a alarm set --in 15m -m "检查构建产物"
 a2a alarm set --every 30m --count 12 -m "巡检远端训练进度"
+a2a alarm set --wild --every 30m --count 24 -m "Wild Mode 周期自主探索"
 a2a alarm ls
 a2a alarm cancel --all
 ```

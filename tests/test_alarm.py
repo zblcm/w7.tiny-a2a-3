@@ -27,6 +27,20 @@ class AlarmStoreTest(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "alarms.json"
 
+    def test_legacy_wild_and_strict_schema(self):
+        item = build_alarm(target="agy:a", creator=None, delay="1h", wild=True)
+        legacy = item.copy()
+        del legacy["wild"]
+        for row in (item, legacy):
+            self.path.write_text(json.dumps({"version": 1, "alarms": [row]}))
+            self.assertIs(AlarmStore(self.path).list_views()[0]["wild"], row.get("wild", False))
+        for edit in ({"wild": 1}, {"wild": "false"}, {"wild": None}, {"unexpected": False}):
+            self.path.write_text(json.dumps({"version": 1, "alarms": [{**item, **edit}]}))
+            with self.assertRaises(ValueError):
+                AlarmStore(self.path)
+        with self.assertRaises(ValueError):
+            build_alarm(target="agy:a", creator=None, delay="1h", wild=1)
+
     def test_durations_timestamps_and_bounds(self):
         self.assertAlmostEqual(parse_duration("500ms"), 0.5)
         self.assertAlmostEqual(parse_duration("1h30m10s"), 5410.0)
@@ -199,3 +213,97 @@ class AlarmDaemonTest(Hosts):
         self.assertEqual(len(await asyncio.to_thread(sync.alarms)), 1)
         await asyncio.to_thread(sync.cancel_alarm, created["id"])
         self.assertEqual(await asyncio.to_thread(sync.alarms), [])
+
+    async def test_wild_cli_and_target_only(self):
+        with self.assertRaises(A2AError):
+            await self.b.set_alarm(delay="1h", wild="false")
+        code, out, err = await self.command("--as", "codex:b", "alarm", "set", "--wild", "--in", "15m",
+                                            "-m", "单次", "--json")
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(json.loads(out)["wild"])
+        self.assertIn("wild", (await self.command("--as", "codex:b", "alarm", "ls"))[1])
+        await self.b.cancel_alarm(json.loads(out)["id"])
+
+        await self.a.bind_twin("codex:b")
+        self.limits["rateLimits"]["primary"]["usedPercent"] = 91
+        now = self.service.clock()
+        self.service.clock = lambda: now
+        done = asyncio.Event()
+        original = self.service._fire_due_alarm
+        async def track(item):
+            await original(item)
+            done.set()
+        with patch.object(self.service, "_fire_due_alarm", track):
+            code, out, err = await self.command("--as", "agy:a", "--json", "alarm", "set", "--wild",
+                                                "--every", "30m", "--count", "2", "-t", "twin", "-m", "原文")
+            self.assertEqual((code, err), (0, ""))
+            self.assertTrue(json.loads(out)["wild"])
+            now += 1800
+            self.service.alarm_wake.set()
+            await asyncio.wait_for(done.wait(), 3)
+            self.assertNotIn("agy", self.service.quota_cache)
+            head, body = envelope(self.requests("turn/start")[0]["input"][0]["text"])
+            self.assertTrue(head["alarm"]["wild"])
+            self.assertEqual(head["alarm"]["firedAt"], iso_time(now))
+            self.assertTrue(head["twin"])
+            self.assertTrue(body.startswith("原文\n\n[a2a:quota]\ncodex"))
+            self.assertIn("退出 wild mode", body)
+            self.assertNotIn("agy", body)
+            self.assertEqual(self.service.alarms.list_views()[0]["body"], "原文")
+
+    async def test_slow_wild_does_not_block_ordinary_or_resurrect_cancelled(self):
+        entered, resume, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        async def pause(params):
+            entered.set()
+            await resume.wait()
+        async def observe(params):
+            delivered.set()
+        self.hooks["account/rateLimits/read"] = pause
+        self.hooks["turn/start"] = observe
+        self.hooks["turn/steer"] = observe
+        async with asyncio.timeout(3):
+            first = await self.b.set_alarm(delay="10ms", wild=True, message="取消")
+            try:
+                await entered.wait()
+                self.assertFalse(self.service.lock("codex:b").locked())
+                await self.b.set_alarm(delay="10ms", wild=True, message="保留")
+                await self.b.set_alarm(delay="20ms", message="普通")
+                await delivered.wait()
+                delivered.clear()
+                await self.b.cancel_alarm(first["id"])
+                self.assertEqual(envelope(self.requests("turn/start")[0]["input"][0]["text"])[1], "普通")
+            finally:
+                resume.set()
+            await delivered.wait()
+            text = self.requests("turn/steer")[0]["input"][0]["text"]
+            self.assertTrue(envelope(text)[1].startswith("保留\n\n[a2a:quota]"))
+            self.assertEqual(len(self.requests("account/rateLimits/read")), 1)
+
+    async def test_cancel_while_waiting_for_lock(self):
+        waiting, finished = asyncio.Event(), asyncio.Event()
+        original = self.service._fire_due_alarm
+        async def observe(item):
+            waiting.set()
+            await original(item)
+            finished.set()
+        async with asyncio.timeout(3):
+            with patch.object(self.service, "_fire_due_alarm", observe):
+                async with self.service.lock("codex:b"):
+                    alarm = await self.b.set_alarm(delay="10ms", wild=True)
+                    await waiting.wait()
+                    await self.b.cancel_alarm(alarm["id"])
+                await finished.wait()
+            self.assertFalse(self.requests("turn/start"))
+
+    async def test_host_returns_expired_quota(self):
+        self.limits["rateLimits"]["primary"].update(resetsAt=1, usedPercent=99)
+        delivered = asyncio.Event()
+        async def observe(params):
+            delivered.set()
+        self.hooks["turn/start"] = observe
+        await self.b.set_alarm(delay="10ms", wild=True)
+        await asyncio.wait_for(delivered.wait(), 3)
+        text = self.requests("turn/start")[0]["input"][0]["text"]
+        self.assertIn("无法读取额度", text)
+        self.assertNotIn("退出 wild mode", text)
+        self.assertEqual(len(self.requests("account/rateLimits/read")), 1)

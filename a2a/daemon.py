@@ -6,6 +6,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, null
 from dataclasses import asdict
 import fcntl
 import inspect
+import math
 import os
 from pathlib import Path
 import signal
@@ -21,6 +22,8 @@ from .alarm import AlarmStore, build_alarm, iso_time
 from .codex import CodexAdapter
 from .config import PairingConfig, default_config_path
 from .identity import HARNESSES, Endpoint, default_socket_path, default_state_dir, format_envelope
+from .meter import (WINDOWS, append_quota_note, collect_host_resources, evaluate_quota_advice,
+                    format_wild_quota_block, low_warnings, make_quota, quota_view)
 from .registry import Registry, require_caller
 
 _DEAD = ("archived", "missing")
@@ -40,12 +43,17 @@ def _text(value, label):
 
 
 class Service:
-    def __init__(self, registry, adapters, config_path, alarms=None, *, clock=time.time):
+    def __init__(self, registry, adapters, config_path, alarms=None, *, clock=time.time, quota_ttl=180.0):
         self.registry = registry
         self.adapters = adapters
         self.config_path = config_path
         self.alarms = alarms if alarms is not None else AlarmStore(registry.path.with_name("alarms.json"))
         self.clock = clock
+        if not math.isfinite(quota_ttl) or quota_ttl <= 0:
+            raise ValueError("额度缓存 TTL 必须是有限正数")
+        self.quota_ttl = quota_ttl
+        self.quota_cache = {}
+        self.quota_tasks = {}
         self.alarm_wake = asyncio.Event()
         self.write_lock = asyncio.Lock()
         self.endpoint_locks = WeakValueDictionary()
@@ -114,6 +122,79 @@ class Service:
     async def sync(self, caller, address, csrfToken, agentapiExe=None):
         return self.adapters["agy"].configure(address, csrfToken, agentapiExe)
 
+    @staticmethod
+    def _expired_windows(quota, now):
+        return [kind for kind in WINDOWS if (window := quota[kind])
+                and window["resetsAt"] is not None and window["resetsAt"] <= now]
+
+    async def _refresh_quota(self, harness):
+        try:
+            result = await self.adapters[harness].quota()
+            now = self.clock()
+            # 宿主可能仍返回上个周期的桶. 剔除旧桶并缓存未知态, 避免到期闹钟循环拉取.
+            expired = self._expired_windows(result, now)
+            if expired:
+                valid = {k: result[k] for k in WINDOWS if k not in expired}
+                result = make_quota(harness, **valid)
+            self.quota_cache[harness] = {**result, "fetchedAt": now}
+        finally:
+            del self.quota_tasks[harness]
+            self.alarm_wake.set()
+
+    def _quota_task(self, harness):
+        if harness not in self.quota_tasks:
+            self.quota_tasks[harness] = asyncio.create_task(self._refresh_quota(harness))
+        return self.quota_tasks[harness]
+
+    def _cached_quota(self, harness, now):
+        quota = self.quota_cache.get(harness)
+        if quota is None or not 0 <= now - quota["fetchedAt"] < self.quota_ttl:
+            return None
+        return None if self._expired_windows(quota, now) else quota
+
+    async def quotas_for(self, harnesses, *, refresh=False, blocking=True):
+        # send 允许读 TTL 过期快照并后台更新. 跨窗口重置的旧值不能触发低额度提醒.
+        harnesses = tuple(dict.fromkeys(harnesses))
+        pending = []
+        now = self.clock()
+        for h in harnesses:
+            if refresh or self._cached_quota(h, now) is None:
+                task = self._quota_task(h)
+                if blocking or h not in self.quota_cache:
+                    pending.append(asyncio.shield(task))
+        if pending:
+            await asyncio.gather(*pending)
+        return self._quota_snapshot(harnesses, self.clock())
+
+    def _quota_snapshot(self, harnesses, now):
+        # 等待另一宿主或本机资源时也可能恰好跨过重置点.
+        snapshot = {h: self.quota_cache[h] for h in harnesses}
+        for h, quota in snapshot.items():
+            if self._expired_windows(quota, now):
+                self._quota_task(h)
+                snapshot[h] = make_quota(h, fetched_at=now, reason="额度窗口已重置, 正在刷新")
+        return snapshot
+
+    async def close_quotas(self):
+        tasks = list(self.quota_tasks.values())
+        for task in tasks:
+            task.cancel()
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        self.quota_tasks.clear()
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                raise outcome
+
+    async def meter(self, caller, refresh=False, cwd=None):
+        _, resources = await asyncio.gather(
+            self.quotas_for(HARNESSES, refresh=refresh), collect_host_resources(cwd))
+        now = self.clock()
+        quotas = self._quota_snapshot(HARNESSES, now)
+        target = Endpoint.parse(caller).harness if caller else None
+        return {"quotas": {h: quota_view(quotas[h], now) for h in HARNESSES}, "resources": resources,
+                "advice": evaluate_quota_advice(wild=False, query=True, quotas=quotas,
+                                                target_harness=target, now=now)}
+
     async def edit(self, change):
         async with self.write_lock:
             draft = self.registry.draft()
@@ -170,11 +251,17 @@ class Service:
     async def send(self, caller, body, to=None, cc=None):
         _text(body, "消息")
         reg = self.registry
-        deadline = asyncio.get_running_loop().time() + 5
         direct = reg.expand([] if to is None else to, caller)
         copies = [e for e in reg.expand([] if cc is None else cc, caller) if e not in direct]
         if not direct and not copies:
             direct = [require_caller(caller)]
+
+        targets = direct + copies
+        source = Endpoint.parse(caller).harness if caller else None
+        hosts = {ep: Endpoint.parse(ep).harness for ep in targets}
+        involved = dict.fromkeys(([source] if source else []) + list(hosts.values()))
+        quotas = await self.quotas_for(involved, blocking=False)
+        deadline = asyncio.get_running_loop().time() + 5
 
         async def deliver(endpoint):
             lock = self.lock(endpoint)
@@ -184,13 +271,18 @@ class Service:
             except TimeoutError:
                 return {"status": "failed", "reason": "等待会话锁超时"}
             try:
-                return await self._deliver(reg, caller, endpoint, body, direct, copies, deadline)
+                note = evaluate_quota_advice(wild=False, quotas=quotas, source_harness=source,
+                                              target_harness=hosts[endpoint])
+                return await self._deliver(reg, caller, endpoint, append_quota_note(body, note),
+                                           direct, copies, deadline)
             finally:
                 lock.release()
 
-        targets = direct + copies
         receipts = await asyncio.gather(*(deliver(e) for e in targets))
-        return {"receipts": dict(zip(targets, receipts, strict=True))}
+        result = {"receipts": dict(zip(targets, receipts, strict=True))}
+        if warnings := low_warnings(quotas, involved):
+            result["warnings"] = warnings
+        return result
 
     async def _prepare_twin(self, draft, caller, harness, model, effort, replace):
         require_caller(caller)
@@ -327,10 +419,10 @@ class Service:
             return {"receipts": receipts, "removed": removed}
 
     async def set_alarm(self, caller, to=None, body=None, every=None, count=None,
-                        until=None, delay=None, at=None):
+                        until=None, delay=None, at=None, wild=False):
         async with self.write_lock:
             target = self.registry.one("self" if to is None else to, caller)
-            item = build_alarm(target=target, creator=caller, body=body, every=every,
+            item = build_alarm(target=target, creator=caller, body=body, every=every, wild=wild,
                                count=count, until=until, delay=delay, at=at, now=self.clock())
             row = await self.probe(target)
             if row["status"] not in _LIVE or row.get("canAcceptDirectInput") is False:
@@ -367,12 +459,6 @@ class Service:
 
     async def _fire_due_alarm(self, item):
         target = item["target"]
-        reg = self.registry
-        meta = {"id": item["id"], "seq": item["fired"] + 1, "firedAt": iso_time(self.clock())}
-        if item["count"] is not None:
-            meta["count"] = item["count"]
-        if item["until"] is not None:
-            meta["until"] = item["until"]
         deadline = asyncio.get_running_loop().time() + 5
         lock = self.lock(target)
         dead = False
@@ -383,8 +469,23 @@ class Service:
             receipt = {"status": "failed", "reason": "等待会话锁超时"}
         else:
             try:
+                # 等锁期间可能已取消或归档. 在实际投递前复核本次触发, 不反向获取写锁.
+                if self.alarms.items.get(item["id"]) != item:
+                    return
+                now = self.clock()
+                meta = {"id": item["id"], "seq": item["fired"] + 1, "firedAt": iso_time(now)}
+                meta.update((k, item[k]) for k in ("count", "until") if item[k] is not None)
+                body = item["body"]
+                if item["wild"]:
+                    h = Endpoint.parse(target).harness
+                    quota = self._cached_quota(h, now)
+                    if quota is None:
+                        return  # 等锁期间跨过重置点, 由调度器重新取数.
+                    meta["wild"] = True
+                    advice = evaluate_quota_advice(wild=True, quotas={h: quota}, target_harness=h, now=now)
+                    body = append_quota_note(body, format_wild_quota_block(quota, advice, now))
                 receipt = await self._deliver(
-                    reg, item["creator"], target, item["body"], [target], [], deadline, alarm=meta)
+                    self.registry, item["creator"], target, body, [target], [], deadline, alarm=meta)
                 if receipt["status"] != "accepted":
                     dead = (await self.probe(target))["status"] in _DEAD
             finally:
@@ -392,7 +493,7 @@ class Service:
 
         # 先释放会话锁再拿 write_lock, 并优先推进内存态以防磁盘异常时同周期死循环重发.
         async with self.write_lock:
-            if item["id"] not in self.alarms.items:
+            if self.alarms.items.get(item["id"]) != item:
                 return
             draft = self.alarms.draft()
             if dead:
@@ -411,18 +512,23 @@ class Service:
     async def run_alarms(self):
         while True:
             self.alarm_wake.clear()
-            items = list(self.alarms.items.values())
-            if not items:
-                await self.alarm_wake.wait()
-                continue
+            delay = None
             now = self.clock()
-            due = [a for a in sorted(items, key=lambda r: (r["nextFireAt"], r["id"])) if a["nextFireAt"] <= now]
-            if due:
-                for item in due:
-                    if item["id"] in self.alarms.items:
-                        await self._fire_due_alarm(item)
+            for item in sorted(self.alarms.items.values(), key=lambda r: (r["nextFireAt"], r["id"])):
+                if item["nextFireAt"] > now:
+                    delay = item["nextFireAt"] - now
+                    break
+                # 未就绪的 wild 不占用调度器, 刷新完成会主动唤醒. 只睡到最近的未来触发点.
+                if item["wild"]:
+                    h = Endpoint.parse(item["target"]).harness
+                    if self._cached_quota(h, now) is None:
+                        self._quota_task(h)
+                        continue
+                await self._fire_due_alarm(item)
+                delay = 0
+                break
+            if delay == 0:
                 continue
-            delay = min(a["nextFireAt"] for a in items) - now
             try:
                 await asyncio.wait_for(self.alarm_wake.wait(), timeout=delay)
             except TimeoutError:
@@ -440,10 +546,16 @@ def create_app(service):
                     caller = str(Endpoint.parse(caller))
                 if request.method == "GET":
                     params = dict(request.query)
-                    if "inspect" in params:
-                        if params["inspect"] not in ("true", "false"):
-                            raise ValueError("inspect 需要 true 或 false")
-                        params["inspect"] = params["inspect"] == "true"
+                    for key in ("inspect", "refresh"):
+                        if key in params:
+                            if params[key] not in ("true", "false"):
+                                raise ValueError(f"{key} 需要 true 或 false")
+                            params[key] = params[key] == "true"
+                    if operation == service.meter:
+                        if "cwd" in params:
+                            raise ValueError("meter 的 cwd 由 X-A2A-Cwd 指定")
+                        cwd = Path(unquote(request.headers.get("X-A2A-Cwd", "")))
+                        params["cwd"] = cwd if cwd.is_absolute() else None
                 else:
                     params = await request.json()
                     if not isinstance(params, dict):
@@ -451,7 +563,8 @@ def create_app(service):
                 if operation == service.spawn and "cwd" not in params:
                     params["cwd"] = unquote(request.headers.get("X-A2A-Cwd", ""))
                 # 在 HTTP 边界拦截多余参数及伪布尔值, 避免字符串 "false" 开启 force.
-                for key in ("force", "alone", "replace", "as_twin", "replace_twin", "twin_only", "inspect", "all"):
+                for key in ("force", "alone", "replace", "as_twin", "replace_twin", "twin_only",
+                            "inspect", "all", "wild", "refresh"):
                     if key in params and type(params[key]) is not bool:
                         raise ValueError(f"{key} 必须是布尔值")
                 try:
@@ -465,7 +578,7 @@ def create_app(service):
                 return web.json_response({"code": "io_error", "message": f"本地读写失败: {exc}"}, status=500)
         return handle
 
-    for name in ("whoami", "twin", "groups", "models"):
+    for name in ("whoami", "twin", "groups", "models", "meter"):
         app.router.add_get(f"/v1/{name}", handler(getattr(service, name)))
     for name in ("resolve", "status", "send", "spawn", "archive", "gc"):
         app.router.add_post(f"/v1/{name}", handler(getattr(service, name)))
@@ -520,6 +633,7 @@ async def serve(state_dir, socket_path, *, adapters=None, config_path=None, cloc
             path.chmod(0o600)
             runner = web.AppRunner(create_app(service))
             await runner.setup()
+            cleanup.push_async_callback(service.close_quotas)
             cleanup.push_async_callback(runner.cleanup)
             await web.SockSite(runner, sock).start()
             scheduler = asyncio.create_task(service.run_alarms())

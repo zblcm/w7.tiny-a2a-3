@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -61,6 +62,22 @@ if "FAIL" in sys.argv[-1]:
     sys.exit(1)
 """)
         self.exe.chmod(0o700)
+        # 独立模拟 usage, 避免混入 agentapi 消息记录或依赖本机真实额度.
+        self.usage = self.root / "usage.json"
+        self.usage.write_text(json.dumps({"command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.9}]}
+        ]}}}))
+        self.usage_cli = self.root / "agy"
+        self.usage_cli.write_text(f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+assert sys.argv[1:] == ["usage", "--json"]
+assert not any(key.startswith(("ANTIGRAVITY_", "CODEX_")) for key in os.environ)
+print((Path.home() / "usage.json").read_text())
+""")
+        self.usage_cli.chmod(0o700)
+        self.limits = {"rateLimits": {"primary": {"windowDurationMins": 10080, "usedPercent": 10,
+                                                  "resetsAt": int(time.time()) + 86400}}}
         self.cwd = self.root / "test project"
         self.cwd.mkdir()
         projects = self.root / ".gemini/config/projects"
@@ -158,6 +175,8 @@ if "FAIL" in sys.argv[-1]:
     def response(self, method, params):
         tid = params.get("threadId")
         match method:
+            case "account/rateLimits/read":
+                return self.limits
             case "initialize" | "thread/name/set":
                 return {}
             case "thread/read" | "thread/resume":

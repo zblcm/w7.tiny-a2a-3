@@ -8,6 +8,7 @@ import time
 
 from .client import A2AError, Client
 from .identity import HARNESSES
+from .meter import format_pct, quota_windows
 
 
 def _spawn_options(parser, twin=False):
@@ -72,6 +73,8 @@ def _parser():
     commands.add_parser("resolve", help="将选择器解析为物理端点").add_argument("selector")
     commands.add_parser("status", help="查看实时状态").add_argument("targets", nargs="*")
     commands.add_parser("models", help="查看模型和配对表").add_argument("--harness", choices=HARNESSES)
+    meter = commands.add_parser("meter", help="查看双宿主额度与本机资源")
+    meter.add_argument("--refresh", action="store_true", help="立即刷新两端额度")
     archive = commands.add_parser("archive", help="归档会话, 默认包含伙伴")
     archive.add_argument("targets", nargs="+")
     archive.add_argument("--force", action="store_true")
@@ -88,6 +91,7 @@ def _parser():
     put = alarms.add_parser("set", help="设置单次 (--in/--at) 或有界周期 (--every) 唤醒")
     put.add_argument("-t", "--to", dest="target", default=argparse.SUPPRESS)
     put.add_argument("--every", help="周期间隔, 如 30m, 2h")
+    put.add_argument("--wild", action="store_true", help="唤醒时附上目标宿主额度和 wild mode 行动建议")
     put.add_argument("--count", type=int, help="最大成功触发次数")
     put.add_argument("--until", help="带时区的 ISO 8601 截止时间")
     put.add_argument("--in", dest="delay", help="单次延时, 如 15m, 10s")
@@ -147,13 +151,15 @@ def _execute(c, a):
             return c.status(*a.targets)
         case "models":
             return c.models(harness=a.harness)
+        case "meter":
+            return c.meter(refresh=a.refresh)
         case "gc":
             return c.gc()
         case "alarm":
             if a.action == "set":
                 body = None if a.message is None else _message(a.message)
                 return c.set_alarm(every=a.every, count=a.count, until=a.until,
-                                   delay=a.delay, at=a.at, message=body, to=a.target)
+                                   delay=a.delay, at=a.at, message=body, to=a.target, wild=a.wild)
             if a.action == "cancel":
                 return c.cancel_alarm(*a.ids, to=a.target, all=a.all_alarms)
             return c.alarms(to=a.target, all=a.all_alarms)
@@ -185,6 +191,32 @@ def _print_status(result):
         print("@" + group, *members)
 
 
+def _print_meter(result):
+    resources = result["resources"]
+    cpu, mem = resources["cpu"], resources["memory"]
+    print(f"CPU  {cpu['cores']} 核  load", *cpu["loadAvg"])
+    print(f"RAM  可用 {mem['availableBytes']/2**30:.1f} / {mem['totalBytes']/2**30:.1f} GiB")
+    for disk in resources["disks"]:
+        print(f"Disk {disk['path']}  可用 {disk['freeBytes']/2**30:.1f} / {disk['totalBytes']/2**30:.1f} GiB")
+    for gpu in resources["gpus"]:
+        print(f"GPU {gpu['index']}  {gpu['name']}  {gpu['usedMiB']} / {gpu['totalMiB']} MiB"
+              f"  利用率 {gpu['utilizationPct']}%")
+    if not resources["gpus"]:
+        print("GPU ", resources.get("gpuError", "未检测到 NVIDIA GPU"))
+    for h, quota in result["quotas"].items():
+        if not quota["available"]:
+            print(h, quota["reason"])
+            continue
+        for _, label, window in quota_windows(quota):
+            if window is None:
+                print(h, label, "额度未知")
+                continue
+            safe = f"{window['safety']['safePct']:.2f}%" if window["safety"] else "未知"
+            pct = format_pct(window["remainingPct"])
+            print(f"{h} {label}  剩余 {pct}  重置 {window['resetAt'] or '未知'}  安全线 {safe}")
+    print(result["advice"])
+
+
 def _print_alarms(rows):
     if not rows:
         print("无")
@@ -193,6 +225,8 @@ def _print_alarms(rows):
         mode = f"every={row['everyText']}" if row["everyText"] else "once"
         fired = f"{row['fired']}/{row['count']}" if row["count"] is not None else str(row["fired"])
         fields = [row["id"], row["target"], mode, f"fired={fired}", f"next={row['nextAt']}"]
+        if row.get("wild"):
+            fields.append("wild")
         if row["everyText"] and row["until"]:
             fields.append(f"until={row['until']}")
         line = " ".join(row["body"].split())
@@ -212,6 +246,8 @@ def _print(result, batch):
     elif batch:
         for endpoint, row in result["receipts"].items():
             print(endpoint, row["status"], *(row[k] for k in ("route", "turnId", "reason") if k in row))
+        for warning in result.get("warnings", []):
+            print(warning)
         if "registryError" in result:
             print(result["registryError"], file=sys.stderr)
     else:
@@ -241,6 +277,8 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False))
     elif a.command == "status":
         _print_status(result)
+    elif a.command == "meter":
+        _print_meter(result)
     elif a.command == "alarm" and a.action in (None, "ls"):
         _print_alarms(result)
     else:

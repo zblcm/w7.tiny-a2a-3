@@ -12,5 +12,6 @@
   - 固定档模型 (`gpt-oss-120b-medium`, `pro`, `flash`, `flash_lite`) 优先精确匹配, 不拆后缀且拒绝显式设置 `--effort`; 可调模型按 `<base>-<low|medium|high>` 组装 RPC `model` slug (未指定 `effort` 时取默认档 `medium`, 同时兼容解析 `transcript.jsonl` 中的 `-tiered-<effort>` 历史后缀).
   - 扫描 `~/.gemini/config/projects/*.json` 按最长路径前缀匹配 `cwd` 所属 `projectId`; 未匹配任何 AGY Project 时直接返回 HTTP `400 invalid_request`.
   - 按需从 `<appDataDir>/brain/<id>/.system_generated/logs/transcript.jsonl` 尾部逆序分块读取当前 `(model, effort)` 与最近一条 `DONE` 状态的 `PLANNER_RESPONSE`.
-- **干净环境投递 (`agentapi send-message`)**:
-  - 构造最小子进程环境变量白名单并显式注入缓存的 `LS_ADDRESS` 与 `CSRF_TOKEN`, 剥离调用方 `ANTIGRAVITY_CONVERSATION_ID`, 防止发件身份串扰.
+- **干净环境投递 (`agentapi send-message`) 与额度查询 (`agy usage --json`)**:
+  - 投递时构造最小子进程环境变量白名单并显式注入缓存的 `LS_ADDRESS` 与 `CSRF_TOKEN`, 剥离调用方 `ANTIGRAVITY_CONVERSATION_ID`, 防止发件身份串扰.
+  - 额度查询按 `ANTIGRAVITY_CLI_EXE` -> `~/.gemini/bin/agy` -> `~/.local/bin/agy` -> `PATH` 查找官方 CLI, 在干净环境下调用 `agy usage --json` 并严格读取 `Gemini Models` 组的 `weekly` 与 `5h` 剩余比例及 `reset_time`.

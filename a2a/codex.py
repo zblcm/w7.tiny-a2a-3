@@ -8,6 +8,8 @@ import uuid
 
 import aiohttp
 
+from .meter import checked_number, make_quota, make_window
+
 
 class _Rejected(Exception):
     """宿主明确拒绝, 或本地前置条件不满足."""
@@ -142,6 +144,27 @@ class CodexAdapter:
             if row is not None:
                 return {**row, "replyError": f"读取回复失败: {exc!r}"}
             return {"status": "unavailable", "reason": f"Codex 查询失败: {exc!r}"}
+
+    async def quota(self, *, now=None):
+        try:
+            async with asyncio.timeout(15), self._connect() as conn:
+                result = await conn.rpc("account/rateLimits/read", {"excludeResetCreditDetails": True})
+            bucket = (result.get("rateLimitsByLimitId") or {}).get("codex") or result["rateLimits"]
+            windows = {}
+            # 不同套餐主次桶顺序不同, 只按精确时长匹配.
+            for window in (bucket.get("primary"), bucket.get("secondary")):
+                if window is None:
+                    continue
+                kind = {300: "fiveHour", 10080: "weekly"}.get(window.get("windowDurationMins"))
+                if not kind:
+                    continue
+                if kind in windows:
+                    raise _ProtocolError("重复额度窗口")
+                used = checked_number(window["usedPercent"], 100)
+                windows[kind] = make_window(100 - used, window.get("resetsAt"))
+            return make_quota("codex", fetched_at=now, **windows)
+        except (*_IO, _Rejected, ValueError, OverflowError, AttributeError) as exc:
+            return make_quota("codex", fetched_at=now, reason=f"Codex 额度查询失败 ({type(exc).__name__})")
 
     async def list_models(self):
         models = []

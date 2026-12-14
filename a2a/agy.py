@@ -10,7 +10,9 @@ from urllib.parse import unquote, urlsplit
 
 import aiohttp
 
+from .alarm import parse_timestamp
 from .identity import Endpoint
+from .meter import checked_number, command_output, make_quota, make_window
 from .registry import atomic_json
 
 FIXED_MODELS = ("gpt-oss-120b-medium", "pro", "flash", "flash_lite")
@@ -180,6 +182,41 @@ class AgyAdapter:
             if row is not None and detail:
                 return {**row, "replyError": f"读取 AGY transcript 失败: {exc!r}"}
             return {"status": "unavailable", "reason": f"AGY 查询失败: {exc!r}"}
+
+    def _usage_cli(self):
+        if exe := self.env.get("ANTIGRAVITY_CLI_EXE"):
+            return exe
+        for path in (self.home / ".gemini/bin/agy", self.home / ".local/bin/agy"):
+            if path.is_file():
+                return str(path)
+        return shutil.which("agy", path=self.env.get("PATH"))
+
+    async def quota(self, *, now=None):
+        # usage 独立于 ConversationService, 不传入会话身份或运行凭证.
+        env = {key: self.env[key] for key in _ENV_KEYS if key in self.env}
+        try:
+            exe = self._usage_cli()
+            if not exe:
+                return make_quota("agy", fetched_at=now, reason="未找到 agy 命令")
+            raw = await command_output(exe, "usage", "--json", timeout=15, env=env)
+            groups = json.loads(raw)["command"]["data"]["groups"]
+            group = next((g for g in groups if g["name"] == "Gemini Models"), None)
+            if group is None:
+                return make_quota("agy", fetched_at=now, reason="未找到 Gemini Models 额度组")
+            windows = {}
+            for bucket in group["buckets"]:
+                kind = {"weekly": "weekly", "5h": "fiveHour"}.get(bucket["window"])
+                if not kind:
+                    continue
+                if kind in windows:
+                    raise ValueError("重复额度窗口")
+                fraction = checked_number(bucket["remaining_fraction"], 1)
+                reset = bucket.get("reset_time")
+                timestamp = None if reset in (None, "") else parse_timestamp(reset)[1]
+                windows[kind] = make_window(fraction * 100, timestamp)
+            return make_quota("agy", fetched_at=now, **windows)
+        except (*_IO, ValueError, OverflowError) as exc:
+            return make_quota("agy", fetched_at=now, reason=f"agy usage 查询失败 ({type(exc).__name__})")
 
     def _models(self):
         # AGY 无独立模型列表接口, 用近期观测补充内置模型.
