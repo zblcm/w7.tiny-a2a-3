@@ -457,6 +457,12 @@ class Service:
                 self.commit_alarms(draft)
             return {"cancelled": cancelled}
 
+    def _wild_harnesses(self, target):
+        own = Endpoint.parse(target).harness
+        twin = self.registry.twins.get(target)
+        peer = Endpoint.parse(twin).harness if twin else ("codex" if own == "agy" else "agy")
+        return (own,) if peer == own else (own, peer)
+
     async def _fire_due_alarm(self, item):
         target = item["target"]
         deadline = asyncio.get_running_loop().time() + 5
@@ -477,13 +483,13 @@ class Service:
                 meta.update((k, item[k]) for k in ("count", "until") if item[k] is not None)
                 body = item["body"]
                 if item["wild"]:
-                    h = Endpoint.parse(target).harness
-                    quota = self._cached_quota(h, now)
-                    if quota is None:
-                        return  # 等锁期间跨过重置点, 由调度器重新取数.
+                    # 等锁期间可能换绑或跨过重置点. 缺失的快照交回调度器刷新.
+                    harnesses = self._wild_harnesses(target)
+                    quotas = {h: self._cached_quota(h, now) for h in harnesses}
+                    if None in quotas.values():
+                        return
                     meta["wild"] = True
-                    advice = evaluate_quota_advice(wild=True, quotas={h: quota}, target_harness=h, now=now)
-                    body = append_quota_note(body, format_wild_quota_block(quota, advice, now))
+                    body = append_quota_note(body, format_wild_quota_block(quotas, harnesses[0], now))
                 receipt = await self._deliver(
                     self.registry, item["creator"], target, body, [target], [], deadline, alarm=meta)
                 if receipt["status"] != "accepted":
@@ -520,9 +526,10 @@ class Service:
                     break
                 # 未就绪的 wild 不占用调度器, 刷新完成会主动唤醒. 只睡到最近的未来触发点.
                 if item["wild"]:
-                    h = Endpoint.parse(item["target"]).harness
-                    if self._cached_quota(h, now) is None:
-                        self._quota_task(h)
+                    missing = [h for h in self._wild_harnesses(item["target"]) if self._cached_quota(h, now) is None]
+                    if missing:
+                        for h in missing:
+                            self._quota_task(h)
                         continue
                 await self._fire_due_alarm(item)
                 delay = 0

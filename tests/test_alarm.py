@@ -14,6 +14,7 @@ from a2a import A2AError, AsyncClient, Client
 from a2a import cli
 from a2a.alarm import AlarmStore, build_alarm, iso_time, parse_duration, parse_timestamp
 from a2a.daemon import serve
+from a2a.meter import make_quota, make_window
 from fakes import Hosts, conversation, thread
 
 
@@ -214,7 +215,7 @@ class AlarmDaemonTest(Hosts):
         await asyncio.to_thread(sync.cancel_alarm, created["id"])
         self.assertEqual(await asyncio.to_thread(sync.alarms), [])
 
-    async def test_wild_cli_and_target_only(self):
+    async def test_wild_cli_and_target_advice(self):
         with self.assertRaises(A2AError):
             await self.b.set_alarm(delay="1h", wild="false")
         code, out, err = await self.command("--as", "codex:b", "alarm", "set", "--wild", "--in", "15m",
@@ -241,18 +242,68 @@ class AlarmDaemonTest(Hosts):
             now += 1800
             self.service.alarm_wake.set()
             await asyncio.wait_for(done.wait(), 3)
-            self.assertNotIn("agy", self.service.quota_cache)
+            self.assertEqual(set(self.service.quota_cache), {"codex", "agy"})
             head, body = envelope(self.requests("turn/start")[0]["input"][0]["text"])
             self.assertTrue(head["alarm"]["wild"])
             self.assertEqual(head["alarm"]["firedAt"], iso_time(now))
             self.assertTrue(head["twin"])
-            self.assertTrue(body.startswith("原文\n\n[a2a:quota]\ncodex"))
-            self.assertIn("退出 wild mode", body)
-            self.assertNotIn("agy", body)
+            self.assertTrue(body.startswith("原文\n\n[a2a:quota]\n自身 (codex)  周额度剩余 9.00%, 低于 10% 周额度红线"))
+            self.assertIn("\n拍档 (agy)  周额度剩余 90.00% (重置时间未知)\n行动建议: ", body)
+            self.assertIn("退出 wild mode", body.splitlines()[-1])
             self.assertEqual(self.service.alarms.list_views()[0]["body"], "原文")
+
+    async def test_wild_same_harness_twin(self):
+        self.threads["c"] = thread("c")
+        await self.b.bind_twin("codex:c")
+        delivered = asyncio.Event()
+
+        async def observe(params):
+            delivered.set()
+
+        self.hooks["turn/start"] = observe
+        await self.b.set_alarm(delay="10ms", wild=True)
+        await asyncio.wait_for(delivered.wait(), 3)
+        body = envelope(self.requests("turn/start")[0]["input"][0]["text"])[1]
+        self.assertEqual(set(self.service.quota_cache), {"codex"})
+        self.assertEqual(len(self.requests("account/rateLimits/read")), 1)
+        self.assertEqual(body.count("自身 (codex)"), 1)
+        self.assertNotIn("拍档", body)
+        self.assertIn("行动建议: 当前额度达到连续安全线", body)
+
+    async def test_wild_unbind_while_waiting_for_lock(self):
+        self.threads["c"] = thread("c")
+        await self.b.bind_twin("codex:c")
+        waiting, delivered = asyncio.Event(), asyncio.Event()
+        original = self.service._fire_due_alarm
+
+        async def track(item):
+            waiting.set()
+            await original(item)
+
+        async def observe(params):
+            delivered.set()
+
+        self.hooks["turn/start"] = observe
+        peer = make_quota("agy", weekly=make_window(2, None))
+        with patch.object(self.service, "_fire_due_alarm", track), patch.object(self.agy, "quota", return_value=peer):
+            async with self.service.lock("codex:b"):
+                await self.b.set_alarm(delay="10ms", wild=True)
+                await asyncio.wait_for(waiting.wait(), 3)
+                self.assertNotIn("agy", self.service.quota_cache)
+                await self.b.unbind_twin()
+            await asyncio.wait_for(delivered.wait(), 3)
+        body = envelope(self.requests("turn/start")[0]["input"][0]["text"])[1]
+        self.assertIn("拍档 (agy)  周额度剩余 2.00%, 低于 10% 周额度红线", body)
+        self.assertIn("行动建议: 当前额度达到连续安全线", body)
+        self.assertNotIn("退出 wild mode", body)
+        self.assertEqual(len(self.requests("account/rateLimits/read")), 1)
 
     async def test_slow_wild_does_not_block_ordinary_or_resurrect_cancelled(self):
         entered, resume, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        peer_entered = asyncio.Event()
+        async def peer_quota():
+            peer_entered.set()
+            return make_quota("agy", weekly=make_window(90, None))
         async def pause(params):
             entered.set()
             await resume.wait()
@@ -262,9 +313,11 @@ class AlarmDaemonTest(Hosts):
         self.hooks["turn/start"] = observe
         self.hooks["turn/steer"] = observe
         async with asyncio.timeout(3):
+            self.enterContext(patch.object(self.agy, "quota", peer_quota))
             first = await self.b.set_alarm(delay="10ms", wild=True, message="取消")
             try:
-                await entered.wait()
+                # 两宿主冷缓存同时发起刷新, 不等待首个查询完成.
+                await asyncio.gather(entered.wait(), peer_entered.wait())
                 self.assertFalse(self.service.lock("codex:b").locked())
                 await self.b.set_alarm(delay="10ms", wild=True, message="保留")
                 await self.b.set_alarm(delay="20ms", message="普通")

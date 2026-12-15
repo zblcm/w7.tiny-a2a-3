@@ -59,6 +59,39 @@ class SafetyTest(unittest.TestCase):
         self.assertIn("略低于安全线", advise(35.001, 35.002))
         self.assertIn("可自由", advise(35, 35))
 
+        q = make_quota("agy", weekly=make_window(40, 86400), fiveHour=make_window(9.999, 9.998 * 360))
+        block = format_wild_quota_block({"agy": q}, "agy", 0)
+        self.assertIn("5h额度剩余 <10%, 达到安全线 (约 10.00%)", block)
+        self.assertIn("可自由", block)
+
+    def test_wild_peer_facts_do_not_change_advice(self):
+        own = quota("agy", 20, 3 * 86400)
+        expected = evaluate_quota_advice(wild=True, target_harness="agy", quotas={"agy": own}, now=0)
+        self.assertIn("可自由", expected)
+        for pct, safe, fact in (
+            (9.999, 5, "剩余 <10%, 低于 10% 周额度红线"),
+            (10, 10, "剩余 10.00%, 达到安全线 10.00%"),
+            (34.999, 35, "剩余 <35.00%, 低于安全线 35.00%"),
+            (35.001, 35.002, "略低于安全线 (约 35.00%)"),
+        ):
+            with self.subTest(pct=pct):
+                peer = make_quota("codex", weekly=make_window(pct, safe * 8640), fiveHour=make_window(3, 3600))
+                block = format_wild_quota_block({"codex": peer, "agy": own}, "agy", 0)
+                first, second, advice = block.splitlines()
+                self.assertEqual(first, "自身 (agy)  周额度剩余 20.00%, 高于安全线 15.00% (约 4320 分钟后重置)")
+                self.assertTrue(second.startswith("拍档 (codex)  周额度"))
+                self.assertIn(fact, second)
+                self.assertIn("5h额度剩余 3.00%, 低于安全线 10.00% (约 60 分钟后重置)", second)
+                self.assertNotIn("退出", block)
+                self.assertNotIn("等待", block)
+                self.assertEqual(advice, expected)
+
+    def test_wild_unavailable_peer(self):
+        quotas = {"codex": quota("codex", 90, 86400), "agy": make_quota("agy", reason="查询失败")}
+        block = format_wild_quota_block(quotas, "codex", 0)
+        self.assertEqual(block.splitlines()[1], "拍档 (agy)  无法读取额度 (查询失败)")
+        self.assertIn("可自由", block.splitlines()[-1])
+
     def test_strict_thresholds_and_self(self):
         for pct, warn in ((4.9999, True), (5, False), (10, False)):
             note = evaluate_quota_advice(wild=False, source_harness="agy", target_harness="agy",
@@ -190,8 +223,7 @@ class MeterTest(Hosts):
         q = result["quotas"]["codex"]
         self.assertIsNone(q["fiveHour"])
         self.assertIn("可自由推进探索", result["advice"])
-        advice = evaluate_quota_advice(wild=True, target_harness="codex", quotas=result["quotas"], now=self.now)
-        block = format_wild_quota_block(q, advice, self.now)
+        block = format_wild_quota_block({"codex": q}, "codex", self.now)
         self.assertIn("周额度剩余 95.00%", block)
         self.assertNotIn("5h", block)
         text = await self.command("meter", "--as", "codex:b")

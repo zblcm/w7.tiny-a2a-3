@@ -94,6 +94,21 @@ def low_warnings(quotas, harnesses):
     return warnings
 
 
+def _safety_fact(label, remaining, safety):
+    safe = safety["safePct"]
+    if not safety["belowSafety"]:
+        # 安全线向上舍入时, 避免出现 "剩余 <10%, 达到安全线 10.00%".
+        if remaining < safe:
+            return f"{label}额度剩余 {format_pct(remaining)}, 达到安全线 (约 {safe:.2f}%)"
+        relation = "高于" if round(remaining, 2) > safe else "达到"
+        return f"{label}额度剩余 {format_pct(remaining)}, {relation}安全线 {safe:.2f}%"
+    # 安全线本身也可能向下舍入, 此时不能把舍入值当作剩余额度的严格上界.
+    if remaining >= safe:
+        return f"{label}额度剩余约 {remaining:.2f}%, 略低于安全线 (约 {safe:.2f}%)"
+    pct = f"<{safe:.2f}%" if round(remaining, 2) == safe else format_pct(remaining)
+    return f"{label}额度剩余 {pct}, 低于安全线 {safe:.2f}%"
+
+
 def _wild_advice(quota, now):
     if not quota["available"]:
         return f"无法读取额度 ({quota['reason']}), 本轮请控制重任务规模."
@@ -104,13 +119,7 @@ def _wild_advice(quota, now):
         if safety is None:
             unknown.append(label + ("额度" if window is None else "重置时间"))
         elif safety["belowSafety"]:
-            remaining, safe = window["remainingPct"], safety["safePct"]
-            # 安全线本身也可能向下舍入, 此时不能把舍入值当作剩余额度的严格上界.
-            if remaining >= safe:
-                low.append(f"{label}额度略低于安全线 (约 {safe:.2f}%)")
-            else:
-                pct = f"<{safe:.2f}%" if round(remaining, 2) == safe else format_pct(remaining)
-                low.append(f"{label}额度剩余 {pct}, 低于安全线 {safe:.2f}%")
+            low.append(_safety_fact(label, window["remainingPct"], safety))
             wait = max(wait, safety["waitMinutes"])
 
     suffix = f" {', '.join(unknown)}未知." if unknown else ""
@@ -138,16 +147,35 @@ def evaluate_quota_advice(*, wild, quotas, source_harness=None, target_harness=N
     return "\n".join(f"如果 {h} 会话处于 wild mode, {_wild_advice(quotas[h], current)}" for h in HARNESSES)
 
 
-def format_wild_quota_block(quota, advice, now):
-    parts = [quota["harness"]]
-    for _, label, window in quota_windows(quota):
+def _wild_quota_line(role, quota, now):
+    harness = quota["harness"]
+    title = f"{role} ({harness})"
+    if not quota["available"]:
+        return f"{title}  无法读取额度 ({quota['reason']})"
+    parts = [title]
+    for kind, label, window in quota_windows(quota):
         if window is None:
             parts.append(f"{label}额度未知")
             continue
+        remaining = window["remainingPct"]
+        safety = window_safety(harness, kind, window, now)
+        if kind == "weekly" and remaining < WILD_EXIT_WEEKLY_PCT:
+            fact = f"{label}额度剩余 {format_pct(remaining)}, 低于 {WILD_EXIT_WEEKLY_PCT:g}% 周额度红线"
+        elif safety is not None:
+            fact = _safety_fact(label, remaining, safety)
+        else:
+            fact = f"{label}额度剩余 {format_pct(remaining)}"
         reset = window["resetsAt"]
         countdown = "重置时间未知" if reset is None else f"约 {math.ceil(max(0, reset - now) / 60)} 分钟后重置"
-        parts.append(f"{label}额度剩余 {format_pct(window['remainingPct'])} ({countdown})")
-    return "  ".join(parts) + "\n" + advice
+        parts.append(f"{fact} ({countdown})")
+    return "  ".join(parts)
+
+
+def format_wild_quota_block(quotas, own, now):
+    lines = [_wild_quota_line("自身", quotas[own], now)]
+    lines.extend(_wild_quota_line("拍档", quota, now) for h, quota in quotas.items() if h != own)
+    lines.append(evaluate_quota_advice(wild=True, quotas=quotas, target_harness=own, now=now))
+    return "\n".join(lines)
 
 
 def append_quota_note(body, note):
