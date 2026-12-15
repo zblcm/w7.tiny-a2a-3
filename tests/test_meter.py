@@ -6,14 +6,15 @@ from datetime import datetime
 import io
 import json
 import math
+import sys
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from a2a import A2AError, AsyncClient, Client, cli
 from a2a.daemon import serve
-from a2a.meter import (collect_host_resources, command_output, evaluate_quota_advice, format_wild_quota_block,
-                       make_quota, make_window, window_safety)
+from a2a.meter import (CommandFailed, collect_host_resources, command_output, diagnostic, evaluate_quota_advice,
+                       format_wild_quota_block, make_quota, make_window, window_safety)
 from fakes import Hosts
 
 RPC = "account/rateLimits/read"
@@ -106,6 +107,55 @@ class SafetyTest(unittest.TestCase):
 
 
 class ProtocolTest(Hosts):
+    async def test_usage_env_and_fast_retry(self):
+        allowed = ("XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+                   "DBUS_SESSION_BUS_ADDRESS", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                   "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+        self.agy.env.update({key: "test" for key in allowed})
+        self.agy.env.update(ANTIGRAVITY_CONVERSATION_ID="a", CODEX_HOME="unrelated", OTHER_SECRET="private")
+        with patch("a2a.agy.command_output", side_effect=[OSError("EOF"), self.usage.read_bytes()]) as run, \
+                patch("a2a.agy.asyncio.sleep") as sleep:
+            self.assertTrue((await self.agy.quota())["available"])
+        sleep.assert_awaited_once_with(0.5)
+        self.assertEqual(run.await_count, 2)
+        for call in run.await_args_list:
+            self.assertEqual(call.kwargs["timeout"], 25)
+            env = call.kwargs["env"]
+            self.assertTrue(all(env[k] == "test" for k in allowed))
+            self.assertFalse(any(k.startswith(("ANTIGRAVITY_", "CODEX_", "OTHER_")) for k in env))
+
+    async def test_usage_retry_limits(self):
+        with patch("a2a.agy.command_output", side_effect=CommandFailed("usage 退出码 1: EOF")) as run, \
+                patch("a2a.agy.asyncio.sleep"):
+            self.assertEqual((await self.agy.quota())["reason"], "usage 退出码 1: EOF")
+            self.assertEqual(run.await_count, 2)
+        with patch("a2a.agy.command_output", side_effect=TimeoutError) as run:
+            self.assertEqual((await self.agy.quota())["reason"], "usage 查询超时 (25s)")
+            run.assert_awaited_once()
+        with patch("a2a.agy.command_output", return_value=b"not json") as run:
+            self.assertIn("JSONDecodeError", (await self.agy.quota())["reason"])
+            run.assert_awaited_once()
+        with patch("a2a.agy.command_output", side_effect=OSError("EOF")) as run, \
+                patch("a2a.agy.asyncio.get_running_loop") as loop:
+            loop.return_value.time.side_effect = [0, 5]
+            self.assertIn("OSError", (await self.agy.quota())["reason"])
+            run.assert_awaited_once()
+
+    async def test_command_error_tail_and_redaction(self):
+        script = r"""
+import sys
+sys.stderr.write('private' * 50000 + '\n\x1b[31mPlease sign in\x1b[0m\x00\n\n')
+sys.exit(1)
+"""
+        with self.assertRaisesRegex(CommandFailed, "^usage 退出码 1: Please sign in$"):
+            await command_output(sys.executable, "-c", script, timeout=3, label="usage")
+        for detail in ("Bearer xyz", "token=secret", "api_key=abc", "https://user:pw@host", "x" * 50):
+            self.assertEqual(diagnostic("失败", detail), "失败")
+        self.assertEqual(diagnostic("失败", "Post https://host/path?key=xyz"), "失败: Post https://host/path")
+        self.assertEqual(diagnostic("失败", 'Post "https://service.example.org/api/long": EOF'),
+                         '失败: Post "<URL>": EOF')
+        self.assertEqual(diagnostic("失败", "短句" * 70), "失败: " + "短句" * 60)
+
     async def test_agy_exact_group_and_clean_env(self):
         other = {"name": "Claude and GPT models", "buckets": [{"window": "weekly", "remaining_fraction": 0}]}
         weekly = {"window": "weekly", "remaining_fraction": 0.35, "reset_time": "2026-12-17T07:50:45Z"}
@@ -158,6 +208,9 @@ class ProtocolTest(Hosts):
         async with asyncio.timeout(2):
             with self.assertRaises(TimeoutError):
                 await command_output(exe, timeout=0.1)
+            with self.assertRaises(TimeoutError):
+                await command_output(sys.executable, "-c", "import os\nwhile True: os.write(2, b'x'*100000)",
+                                     timeout=0.1)
 
     async def test_shutdown_cancels_inflight_refresh(self):
         entered = asyncio.Event()
@@ -229,6 +282,85 @@ class MeterTest(Hosts):
         text = await self.command("meter", "--as", "codex:b")
         self.assertIn("codex 周  剩余 95.00%", text)
         self.assertNotIn("codex 5h", text)
+
+    async def test_lkg_age_cooldown_explicit_refresh_and_recovery(self):
+        start = self.now
+        self.limits["rateLimits"]["primary"]["resetsAt"] = start + 86400
+        fresh = (await self.b.meter())["quotas"]["codex"]
+        self.assertEqual((fresh["stale"], fresh["ageSec"], fresh["refreshError"]), (False, 0, None))
+        self.now += 120
+        self.rpc_fail[RPC] = "rate limited"
+        q = (await self.b.meter(refresh=True))["quotas"]["codex"]
+        self.assertTrue(q["available"] and q["stale"])
+        self.assertEqual((q["fetchedAt"], q["lastAttemptAt"], q["ageSec"]), (start, self.now, 120))
+        self.assertEqual(q["weekly"]["safety"]["safePct"], 9.99)
+        self.assertEqual(q["weekly"]["remainingPct"], 90)
+        self.assertIsNone(q["reason"])
+        message = "缓存 2m 前, 刷新失败: 额度查询被拒绝: rate limited"
+        self.assertIn(message, await self.command("meter"))
+        self.assertIn(message, format_wild_quota_block({"codex": q}, "codex", self.now))
+        self.now += 59
+        await self.b.send("冷却期内")
+        self.assertEqual(len(self.requests(RPC)), 2)
+        self.assertFalse(self.service.quota_tasks)
+        self.now += 1
+        q = (await self.b.meter())["quotas"]["codex"]
+        self.assertEqual((len(self.requests(RPC)), q["ageSec"], q["fetchedAt"]), (3, 180, start))
+        del self.rpc_fail[RPC]
+        self.limits["rateLimits"]["primary"]["usedPercent"] = 30
+        q = (await self.b.meter(refresh=True))["quotas"]["codex"]
+        self.assertEqual((len(self.requests(RPC)), q["weekly"]["remainingPct"]), (4, 70))
+        self.assertEqual((q["stale"], q["refreshError"], q["fetchedAt"]), (False, None, self.now))
+
+    async def test_lkg_prunes_each_window_even_during_cooldown(self):
+        self.limits["rateLimits"]["primary"].update(usedPercent=99, resetsAt=self.now + 10)
+        self.limits["rateLimits"]["secondary"] = {
+            "windowDurationMins": 300, "usedPercent": 40, "resetsAt": self.now + 20}
+        await self.b.meter()
+        self.rpc_fail[RPC] = "denied"
+        result = await self.b.meter(refresh=True)
+        self.assertIn("退出 wild mode", result["advice"])
+        self.now += 10
+        result = await self.b.meter()
+        q = result["quotas"]["codex"]
+        self.assertTrue(q["available"] and q["stale"])
+        self.assertIsNone(q["weekly"])
+        self.assertEqual(q["fiveHour"]["remainingPct"], 60)
+        self.assertNotIn("退出 wild mode", result["advice"])
+        self.assertNotIn("warnings", await self.b.send("已跨周重置"))
+        self.now += 10
+        q = (await self.b.meter())["quotas"]["codex"]
+        self.assertFalse(q["available"] or q["stale"])
+        self.assertIsNone(q["fiveHour"])
+        self.assertIn("codex  额度不可用: 额度查询被拒绝: denied", await self.command("meter"))
+        self.assertEqual(len(self.requests(RPC)), 4)
+
+    async def test_lkg_age_limit_applies_to_send_and_alarm(self):
+        self.limits["rateLimits"]["primary"]["usedPercent"] = 99
+        await self.b.meter()
+        self.now += 3599
+        self.rpc_fail[RPC] = "fail"
+        result = await self.b.meter(refresh=True)
+        self.assertTrue(result["quotas"]["codex"]["stale"])
+        self.assertIn("warnings", await self.b.send("上限内"))
+        self.now += 1
+        self.assertIsNone(self.service._cached_quota("codex", self.now))
+        self.assertNotIn("warnings", await self.b.send("上限外"))
+        q = (await self.b.meter())["quotas"]["codex"]
+        self.assertFalse(q["available"])
+        self.assertIsNone(q["weekly"])
+        self.assertEqual(len(self.requests(RPC)), 3)
+
+    async def test_failed_cold_cache_uses_shorter_ttl(self):
+        self.service.quota_ttl = 15
+        self.rpc_fail[RPC] = "fail"
+        await self.b.meter()
+        self.now += 14
+        await self.b.meter()
+        self.assertEqual(len(self.requests(RPC)), 1)
+        self.now += 1
+        await self.b.meter()
+        self.assertEqual(len(self.requests(RPC)), 2)
 
     async def test_first_send_and_group_warnings(self):
         self.limits["rateLimits"]["primary"]["usedPercent"] = 99

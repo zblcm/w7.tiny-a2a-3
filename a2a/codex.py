@@ -8,7 +8,7 @@ import uuid
 
 import aiohttp
 
-from .meter import checked_number, make_quota, make_window
+from .meter import checked_number, diagnostic, make_quota, make_window
 
 
 class _Rejected(Exception):
@@ -88,15 +88,15 @@ class _Connection:
                 break
             params["cursor"] = page["nextCursor"]
 
-    async def last_reply(self, tid):
+    async def last_reply(self, tid, *, full=False):
         # 按需分开取轮次和消息, 跳过尚在生成的片段.
         async for turn in self.pages("thread/turns/list", threadId=tid, itemsView="notLoaded"):
             async for entry in self.pages("thread/items/list", threadId=tid, turnId=turn["id"]):
                 if turn["status"] == "inProgress" and entry.get("completedAtMs") is None:
                     continue
                 item = entry["item"]
-                if item["type"] == "agentMessage" and (text := item["text"].strip()):
-                    return text[:1000]
+                if item["type"] == "agentMessage" and (text := item["text"]).strip():
+                    return text if full else text.strip()[:1000]
         return ""
 
 
@@ -132,13 +132,13 @@ class CodexAdapter:
                 await ws.send_json({"method": "initialized", "params": {}})
                 yield conn
 
-    async def probe(self, tid, *, detail=False, model=False):
+    async def probe(self, tid, *, detail=False, model=False, full=False):
         row = None
         try:
             async with asyncio.timeout(5), self._connect() as conn:
                 row = await conn.read(tid)
                 if detail and row["status"] not in ("archived", "missing"):
-                    row["lastReply"] = await conn.last_reply(tid)
+                    row["lastReply"] = await conn.last_reply(tid, full=full)
                 return row
         except (*_IO, _Rejected) as exc:
             if row is not None:
@@ -163,8 +163,13 @@ class CodexAdapter:
                 used = checked_number(window["usedPercent"], 100)
                 windows[kind] = make_window(100 - used, window.get("resetsAt"))
             return make_quota("codex", fetched_at=now, **windows)
-        except (*_IO, _Rejected, ValueError, OverflowError, AttributeError) as exc:
-            return make_quota("codex", fetched_at=now, reason=f"Codex 额度查询失败 ({type(exc).__name__})")
+        except TimeoutError:
+            reason = "额度查询超时 (15s)"
+        except _Rejected as exc:
+            reason = diagnostic("额度查询被拒绝", str(exc).partition(": ")[2])
+        except (*_IO, ValueError, OverflowError, AttributeError) as exc:
+            reason = f"连接或协议异常 ({type(exc).__name__})"
+        return make_quota("codex", fetched_at=now, reason=reason)
 
     async def list_models(self):
         models = []

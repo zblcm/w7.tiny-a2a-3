@@ -8,19 +8,26 @@ import time
 
 from .client import A2AError, Client
 from .identity import HARNESSES
-from .meter import format_pct, quota_windows
+from .meter import format_pct, quota_windows, stale_note
 
 
 def _spawn_options(parser, twin=False):
-    parser.add_argument("--harness", choices=HARNESSES, required=not twin)
+    parser.add_argument("--harness", choices=HARNESSES, required=not twin,
+                        help="默认选择互补宿主, 同宿主需指定 --model" if twin else "新会话宿主")
     parser.add_argument("-m", "--message", dest="prompt", help="首条消息, - 表示 stdin")
-    for option in ("model", "effort", "name", "cwd"):
-        parser.add_argument("--" + option)
+    parser.add_argument("--model", help="新会话模型, 指定后跳过模型配对推断")
+    parser.add_argument("--effort", help="新会话思考档位")
+    parser.add_argument("--name", help="为新会话登记全局名字")
+    parser.add_argument("--cwd", help="新会话工作目录, 默认当前目录")
     if twin:
-        parser.add_argument("--replace", action="store_true")
+        parser.add_argument("--replace", action="store_true", help="替换已有绑定, 不归档原拍档")
     else:
         parser.add_argument("--twin", dest="as_twin", action="store_true")
         parser.add_argument("--replace-twin", action="store_true")
+
+
+def _action(actions, name, description):
+    return actions.add_parser(name, help=description, description=description)
 
 
 def _parser():
@@ -37,33 +44,38 @@ def _parser():
     who.add_argument("--endpoint", action="store_true")
 
     name = commands.add_parser("name", help="查询或设置名字")
-    name.add_argument("--raw", action="store_true")
+    name.add_argument("--raw", action="store_true", help="仅输出名字, 无名字时退出码为 1")
     names = name.add_subparsers(dest="action", parser_class=make_parser)
-    get = names.add_parser("get")
-    get.add_argument("target", nargs="?", default="self")
-    get.add_argument("--raw", action="store_true", default=argparse.SUPPRESS)
-    put = names.add_parser("set")
-    put.add_argument("handle")
-    put.add_argument("target", nargs="?")
-    put.add_argument("--force", action="store_true")
-    names.add_parser("rm").add_argument("target", nargs="?")
+    target = "目标会话的名字、端点或 twin, 默认自身"
+    get = _action(names, "get", "查询会话的全局名字")
+    get.add_argument("target", nargs="?", default="self", help=target)
+    get.add_argument("--raw", action="store_true", default=argparse.SUPPRESS, help="仅输出名字")
+    put = _action(names, "set", "登记或更改会话名字, 改名时同步更新群组")
+    put.add_argument("handle", help="新的全局唯一名字")
+    put.add_argument("target", nargs="?", help=target)
+    put.add_argument("--force", action="store_true", help="允许接管其他会话占用的名字")
+    _action(names, "rm", "移除名字及其群组成员资格, 保留会话").add_argument("target", nargs="?", help=target)
 
     twin = commands.add_parser("twin", help="查看或管理结对")
-    twin.add_argument("--endpoint", action="store_true")
+    view = twin.add_mutually_exclusive_group()
+    view.add_argument("--endpoint", action="store_true", help="仅输出拍档端点, 不查询宿主")
+    view.add_argument("--full", action="store_true", help="显示拍档最近一次完整回复, 默认单行摘要")
     twins = twin.add_subparsers(dest="action", parser_class=make_parser)
-    _spawn_options(twins.add_parser("spawn"), twin=True)
-    bind = twins.add_parser("bind")
-    bind.add_argument("target")
-    bind.add_argument("--replace", action="store_true")
-    twins.add_parser("unbind")
-    twins.add_parser("archive").add_argument("--force", action="store_true")
+    _spawn_options(_action(twins, "spawn", "默认在互补宿主创建顶层会话并双向绑定, 用 -m 立即发信"), twin=True)
+    bind = _action(twins, "bind", "与已有顶层会话静默双向绑定, 不发信、不唤醒对方")
+    bind.add_argument("target", help="已有顶层会话的名字或端点")
+    bind.add_argument("--replace", action="store_true", help="任一方已有其他拍档时, 解除原绑定后重新结对")
+    _action(twins, "unbind", "仅解除双向绑定, 不归档对方会话")
+    archive = _action(twins, "archive", "归档当前拍档会话并解除绑定, 保留自身")
+    archive.add_argument("--force", action="store_true", help="对方处于 active 时必须指定, 将中断其当前任务")
 
     group = commands.add_parser("group", help="管理群组").add_subparsers(dest="action", parser_class=make_parser)
-    group.add_parser("ls")
-    put = group.add_parser("set")
-    put.add_argument("group_id")
-    put.add_argument("members", nargs="+")
-    group.add_parser("rm").add_argument("group_id")
+    _action(group, "ls", "列出所有群组与成员名字")
+    group_id = "群组名, 设置或删除时不带 @, 发信时用 @群组名"
+    put = _action(group, "set", "创建群组或替换全部成员, 按名字去重")
+    put.add_argument("group_id", help=group_id)
+    put.add_argument("members", nargs="+", help="已登记的会话名字列表")
+    _action(group, "rm", "删除群组, 保留成员及其名字").add_argument("group_id", help=group_id)
 
     _spawn_options(commands.add_parser("spawn", help="创建顶层会话"))
     send = commands.add_parser("send", help="投递消息, 缺省唤醒自身")
@@ -134,7 +146,7 @@ def _execute(c, a):
                 return c.unbind_twin()
             if a.action == "archive":
                 return c.archive_twin(force=a.force)
-            return c.twin_endpoint() if a.endpoint else c.my_twin()
+            return c.twin_endpoint() if a.endpoint else c.my_twin(full=a.full)
         case "spawn" | "twin":
             options = dict(harness=a.harness, prompt=_message(a.prompt), model=a.model,
                            effort=a.effort, cwd=a.cwd, name=a.name)
@@ -173,22 +185,48 @@ def _execute(c, a):
                 time.sleep(a.interval)
 
 
+def _summary(text, limit):
+    line = " ".join(text.split())
+    return line if len(line) <= limit else line[:limit - 3] + "..."
+
+
+def _print_twin(result, full):
+    if result and result.get("lastReply") and not full:
+        result = {**result, "lastReply": _summary(result["lastReply"], 120)}
+    _print(result, batch=False)
+
+
 def _print_status(result):
     names = {ep: name for name, ep in result["names"].items()}
     if not result["sessions"]:
         print("无")
         return
     for ep, row in result["sessions"].items():
-        fields = [ep, names.get(ep), row["status"], row.get("model"), row.get("effort")]
+        fields = [ep, names.get(ep) or "-", row["status"], row.get("model") or "-", row.get("effort") or "-"]
         summary = row.get("reason") or row.get("replyError") or row.get("lastReply") or row.get("title")
         if summary:
-            line = " ".join(summary.split())
-            fields.append(line if len(line) <= 80 else line[:77] + "...")
-        print("  ".join(field for field in fields if field))
+            fields.append(_summary(summary, 80))
+        print("  ".join(fields))
     for a, b in result["twins"]:
         print("twin", a, "<->", b)
     for group, members in result["groups"].items():
         print("@" + group, *members)
+
+
+def _print_models(result):
+    pairing = result["pairing"]
+    for agy, codex in pairing["models"].items():
+        print(f"pair  {agy} <-> {codex}")
+    for direction in ("agy_to_codex", "codex_to_agy"):
+        mapping = "  ".join(f"{src}->{dst}" for src, dst in pairing[direction].items())
+        print(f"effort  {direction}  {mapping or '-'}")
+    for harness, catalog in result["harnesses"].items():
+        if not catalog["available"]:
+            print(f"{harness}  不可用: {catalog['reason']}")
+            continue
+        for model in catalog["models"]:
+            efforts = ",".join(model["efforts"]) or "-"
+            print(f"{harness}  {model['id']}  efforts={efforts}  default={model['defaultEffort'] or '-'}")
 
 
 def _print_meter(result):
@@ -205,8 +243,10 @@ def _print_meter(result):
         print("GPU ", resources.get("gpuError", "未检测到 NVIDIA GPU"))
     for h, quota in result["quotas"].items():
         if not quota["available"]:
-            print(h, quota["reason"])
+            print(f"{h}  额度不可用: {quota['reason']}")
             continue
+        if quota.get("stale"):
+            print(f"{h}  {stale_note(quota, quota['ageSec'])}")
         for _, label, window in quota_windows(quota):
             if window is None:
                 print(h, label, "额度未知")
@@ -229,8 +269,7 @@ def _print_alarms(rows):
             fields.append("wild")
         if row["everyText"] and row["until"]:
             fields.append(f"until={row['until']}")
-        line = " ".join(row["body"].split())
-        fields.append(line if len(line) <= 60 else line[:57] + "...")
+        fields.append(_summary(row["body"], 60))
         if row["lastError"]:
             fields.append(f"error={row['lastError']}")
         print("  ".join(fields))
@@ -275,8 +314,12 @@ def main(argv=None):
     spawn = a.command == "spawn" or (a.command == "twin" and a.action == "spawn")
     if a.json:
         print(json.dumps(result, ensure_ascii=False))
+    elif a.command == "twin" and a.action is None and not a.endpoint:
+        _print_twin(result, full=a.full)
     elif a.command == "status":
         _print_status(result)
+    elif a.command == "models":
+        _print_models(result)
     elif a.command == "meter":
         _print_meter(result)
     elif a.command == "alarm" and a.action in (None, "ls"):

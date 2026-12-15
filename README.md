@@ -67,10 +67,13 @@ a2a name --raw
 a2a twin --endpoint
 a2a resolve twin
 
-# 一键拉起互补宿主 twin (自动按当前会话模型与档位配对, 并在首条消息送达前完成双向绑定):
+# 一键拉起互补宿主 twin, 或与已有顶层会话静默绑定双向 twin:
 a2a twin spawn -m "请审阅当前架构方案并通过 a2a send -t twin 回复."
+a2a twin bind backend-1
 a2a twin
+a2a twin --full
 a2a send -t twin -m "已更新接口定义, 请继续检查边界条件."
+a2a twin unbind
 a2a twin archive
 
 # 通用顶层会话孵化, 全局命名, @group 群发, 状态巡检与双 idle 连坐归档:

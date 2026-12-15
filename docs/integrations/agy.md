@@ -14,4 +14,4 @@
   - 按需从 `<appDataDir>/brain/<id>/.system_generated/logs/transcript.jsonl` 尾部逆序分块读取当前 `(model, effort)` 与最近一条 `DONE` 状态的 `PLANNER_RESPONSE`.
 - **干净环境投递 (`agentapi send-message`) 与额度查询 (`agy usage --json`)**:
   - 投递时构造最小子进程环境变量白名单并显式注入缓存的 `LS_ADDRESS` 与 `CSRF_TOKEN`, 剥离调用方 `ANTIGRAVITY_CONVERSATION_ID`, 防止发件身份串扰.
-  - 额度查询按 `ANTIGRAVITY_CLI_EXE` -> `~/.gemini/bin/agy` -> `~/.local/bin/agy` -> `PATH` 查找官方 CLI, 在干净环境下调用 `agy usage --json` 并严格读取 `Gemini Models` 组的 `weekly` 与 `5h` 剩余比例及 `reset_time`.
+  - 额度查询按 `ANTIGRAVITY_CLI_EXE` -> `~/.gemini/bin/agy` -> `~/.local/bin/agy` -> `PATH` 查找官方 CLI, 保留 `XDG_{RUNTIME_DIR,CONFIG_HOME,CACHE_HOME,STATE_HOME}`、`DBUS_SESSION_BUS_ADDRESS` (Keyring 鉴权) 与代理环境变量并剥离会话/LS 凭证, 以单次 `25s` 超时 (首次 `<5s` 快速失败时自动重试 1 次) 调用 `agy usage --json` 严格读取 `Gemini Models` 组的 `weekly` 与 `5h` 剩余比例及 `reset_time`.

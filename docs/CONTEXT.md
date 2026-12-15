@@ -37,7 +37,7 @@ AgyAdapter  CodexAdapter
 
 ## 2. 本地 Unix HTTP 路由与三条关键流转路径
 
-- **只读接口**: `GET /v1/whoami`, `GET /v1/twin` (`?inspect=true|false`), `GET /v1/groups`, `GET /v1/models` (`?harness=...`), `GET /v1/meter` (`?refresh=true|false`).
+- **只读接口**: `GET /v1/whoami`, `GET /v1/twin` (`?inspect=true|false&full=true|false`), `GET /v1/groups`, `GET /v1/models` (`?harness=...`), `GET /v1/meter` (`?refresh=true|false`).
 - **动作与变更接口**: `POST /v1/resolve`, `POST /v1/status`, `POST /v1/send`, `POST /v1/spawn`, `POST /v1/archive`, `POST /v1/gc`, `POST /v1/name/{get,set,rm}`, `POST /v1/group/{set,rm}`, `POST /v1/twin/{bind,unbind}`, `POST /v1/{alarms,alarm/set,alarm/cancel}` 以及凭证刷新 `POST /local/harnesses/agy`.
 
 1. **零竞态孵化与首投锁交接 (`POST /v1/spawn`)**:

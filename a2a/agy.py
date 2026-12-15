@@ -12,7 +12,7 @@ import aiohttp
 
 from .alarm import parse_timestamp
 from .identity import Endpoint
-from .meter import checked_number, command_output, make_quota, make_window
+from .meter import CommandFailed, checked_number, command_output, make_quota, make_window
 from .registry import atomic_json
 
 FIXED_MODELS = ("gpt-oss-120b-medium", "pro", "flash", "flash_lite")
@@ -20,6 +20,11 @@ _ADJUSTABLE = ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-
                "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5")
 _EFFORTS = ("low", "medium", "high")
 _ENV_KEYS = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR")
+_USAGE_ENV_KEYS = _ENV_KEYS + (
+    "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "DBUS_SESSION_BUS_ADDRESS",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+)
+_USAGE_TIMEOUT = 25
 
 
 def split_model(slug):
@@ -66,15 +71,15 @@ def _rows(path):
                     yield json.loads(line)
 
 
-def _details(path, model, reply):
+def _details(path, model, reply, full=False):
     result = {}
     for row in _rows(path):
         if model and isinstance(row.get("model"), str) and row["model"]:
             result["model"], result["effort"] = split_model(row["model"])
             model = False
         if (reply and row.get("type") == "PLANNER_RESPONSE" and row.get("status") == "DONE"
-                and (text := row.get("content", "").strip())):
-            result["lastReply"] = text[:1000]
+                and (text := row.get("content", "")).strip()):
+            result["lastReply"] = text if full else text.strip()[:1000]
             reply = False
         if not model and not reply:
             break
@@ -168,7 +173,7 @@ class AgyAdapter:
         return {"status": status, "runState": run, "title": annotations.get("title") or state.get("summary"),
                 "isSubagent": bool(meta.get("parentConversationId") or (root and root != tid))}
 
-    async def probe(self, tid, *, detail=False, model=False):
+    async def probe(self, tid, *, detail=False, model=False, full=False):
         row = None
         try:
             async with asyncio.timeout(5):
@@ -176,7 +181,7 @@ class AgyAdapter:
                 if (detail or model) and row["status"] not in ("archived", "missing"):
                     Endpoint("agy", tid)
                     path = self.brain / tid / ".system_generated/logs/transcript.jsonl"
-                    row.update(await asyncio.to_thread(_details, path, model or detail, detail))
+                    row.update(await asyncio.to_thread(_details, path, model or detail, detail, full))
                 return row
         except (*_IO, _RpcError) as exc:
             if row is not None and detail:
@@ -191,14 +196,27 @@ class AgyAdapter:
                 return str(path)
         return shutil.which("agy", path=self.env.get("PATH"))
 
+    async def _usage(self, exe):
+        # usage 需要代理和桌面密钥环, 不传入会话身份或 LS 凭证. 只重试快速失败的命令.
+        env = {key: self.env[key] for key in _USAGE_ENV_KEYS if key in self.env}
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        for attempt in range(2):
+            try:
+                return await command_output(exe, "usage", "--json", timeout=_USAGE_TIMEOUT, env=env, label="usage")
+            except (TimeoutError, FileNotFoundError, PermissionError):
+                raise
+            except OSError:
+                if attempt or loop.time() - started >= 5:
+                    raise
+                await asyncio.sleep(0.5)
+
     async def quota(self, *, now=None):
-        # usage 独立于 ConversationService, 不传入会话身份或运行凭证.
-        env = {key: self.env[key] for key in _ENV_KEYS if key in self.env}
         try:
             exe = self._usage_cli()
             if not exe:
                 return make_quota("agy", fetched_at=now, reason="未找到 agy 命令")
-            raw = await command_output(exe, "usage", "--json", timeout=15, env=env)
+            raw = await self._usage(exe)
             groups = json.loads(raw)["command"]["data"]["groups"]
             group = next((g for g in groups if g["name"] == "Gemini Models"), None)
             if group is None:
@@ -215,8 +233,13 @@ class AgyAdapter:
                 timestamp = None if reset in (None, "") else parse_timestamp(reset)[1]
                 windows[kind] = make_window(fraction * 100, timestamp)
             return make_quota("agy", fetched_at=now, **windows)
-        except (*_IO, ValueError, OverflowError) as exc:
-            return make_quota("agy", fetched_at=now, reason=f"agy usage 查询失败 ({type(exc).__name__})")
+        except TimeoutError:
+            reason = f"usage 查询超时 ({_USAGE_TIMEOUT}s)"
+        except CommandFailed as exc:
+            reason = str(exc)
+        except (*_IO, ValueError, OverflowError, AttributeError) as exc:
+            reason = f"usage 连接或协议异常 ({type(exc).__name__})"
+        return make_quota("agy", fetched_at=now, reason=reason)
 
     def _models(self):
         # AGY 无独立模型列表接口, 用近期观测补充内置模型.

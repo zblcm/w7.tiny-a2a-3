@@ -8,4 +8,4 @@
 - **原生 sub-agent vs 跨宿主与 `twin` 结对**:
   - 同宿主内做常规子任务拆分 (如并行检索, 局部独立小修改), 优先用当前宿主自带的 sub-agent 机制, 不必绕道 `a2a`.
   - 需要跨宿主借力时: 一次性或批量独立子会话可用 `a2a spawn --harness codex|agy -m '...'` 创建顶层 thread 当作是你的 sub-agent 身份, 完工后 `a2a archive <目标>` 归档.
-  - 用户明确要求 gemini-GPT 结对, 或收到 `"twin": true` 来信邀请你作为拍档参与协作时, 请拉起 `twin-workflow` skill 了解具体配合章程. 使用拍档结对系统 `a2a twin spawn -m '...'` 可以自动拉起拍档, `a2a twin` 查看拍档状态.
+  - 用户明确要求 gemini-GPT 结对, 或收到 `"twin": true` 来信邀请你作为拍档参与协作时, 请拉起 `twin-workflow` skill 了解具体配合章程. 可用 `a2a twin spawn -m '...'` 新建互补拍档, 或用 `a2a twin bind <已有成员>` 与现成顶层会话静默结对, `a2a twin` 查看拍档状态.

@@ -22,12 +22,13 @@ from .alarm import AlarmStore, build_alarm, iso_time
 from .codex import CodexAdapter
 from .config import PairingConfig, default_config_path
 from .identity import HARNESSES, Endpoint, default_socket_path, default_state_dir, format_envelope
-from .meter import (WINDOWS, append_quota_note, collect_host_resources, evaluate_quota_advice,
+from .meter import (WINDOWS, append_quota_note, collect_host_resources, evaluate_quota_advice, expired_windows,
                     format_wild_quota_block, low_warnings, make_quota, quota_view)
 from .registry import Registry, require_caller
 
 _DEAD = ("archived", "missing")
 _LIVE = ("idle", "notLoaded", "active")
+FAILURE_RETRY_SECONDS = 60.0
 
 
 def _top_level(endpoint, row):
@@ -86,14 +87,14 @@ class Service:
         reg = self.registry
         return {"endpoint": caller, "name": reg.name_of(caller), "twin": reg.twins.get(caller)}
 
-    async def twin(self, caller, inspect=True):
+    async def twin(self, caller, inspect=True, full=False):
         reg = self.registry
         endpoint = reg.twins.get(require_caller(caller))
         if not endpoint:
             return None
         item = {"endpoint": endpoint, "name": reg.name_of(endpoint)}
         if inspect:
-            item.update(await self.probe(endpoint, detail=True))
+            item.update(await self.probe(endpoint, detail=True, full=full))
         return item
 
     async def get_name(self, caller, target="self"):
@@ -123,20 +124,27 @@ class Service:
         return self.adapters["agy"].configure(address, csrfToken, agentapiExe)
 
     @staticmethod
-    def _expired_windows(quota, now):
-        return [kind for kind in WINDOWS if (window := quota[kind])
-                and window["resetsAt"] is not None and window["resetsAt"] <= now]
+    def _prune_quota(quota, now):
+        expired = expired_windows(quota, now)
+        if not expired:
+            return quota
+        valid = {**quota, **dict.fromkeys(expired)}
+        if any(valid[k] for k in WINDOWS):
+            return valid
+        return make_quota(quota["harness"], fetched_at=now, reason="额度窗口已过期")
 
     async def _refresh_quota(self, harness):
         try:
             result = await self.adapters[harness].quota()
             now = self.clock()
-            # 宿主可能仍返回上个周期的桶. 剔除旧桶并缓存未知态, 避免到期闹钟循环拉取.
-            expired = self._expired_windows(result, now)
-            if expired:
-                valid = {k: result[k] for k in WINDOWS if k not in expired}
-                result = make_quota(harness, **valid)
-            self.quota_cache[harness] = {**result, "fetchedAt": now}
+            # 宿主可能仍返回上个周期的桶. 新旧快照都按本次查询完成时间检查重置点.
+            result = self._prune_quota({**result, "fetchedAt": now, "lastAttemptAt": now}, now)
+            if not result["available"] and (previous := self.quota_cache.get(harness)):
+                previous = self._prune_quota(previous, now)
+                if previous["available"]:
+                    # 失败只更新尝试时间, 连续失败不能延长上一次成功快照的寿命.
+                    result = {**previous, "stale": True, "refreshError": result["reason"], "lastAttemptAt": now}
+            self.quota_cache[harness] = result
         finally:
             del self.quota_tasks[harness]
             self.alarm_wake.set()
@@ -148,9 +156,12 @@ class Service:
 
     def _cached_quota(self, harness, now):
         quota = self.quota_cache.get(harness)
-        if quota is None or not 0 <= now - quota["fetchedAt"] < self.quota_ttl:
+        if quota is None or expired_windows(quota, now):
             return None
-        return None if self._expired_windows(quota, now) else quota
+        if not quota["available"] or quota["stale"]:
+            cooldown = min(FAILURE_RETRY_SECONDS, self.quota_ttl)
+            return quota if 0 <= now - quota["lastAttemptAt"] < cooldown else None
+        return quota if 0 <= now - quota["fetchedAt"] < self.quota_ttl else None
 
     async def quotas_for(self, harnesses, *, refresh=False, blocking=True):
         # send 允许读 TTL 过期快照并后台更新. 跨窗口重置的旧值不能触发低额度提醒.
@@ -170,9 +181,9 @@ class Service:
         # 等待另一宿主或本机资源时也可能恰好跨过重置点.
         snapshot = {h: self.quota_cache[h] for h in harnesses}
         for h, quota in snapshot.items():
-            if self._expired_windows(quota, now):
+            if expired_windows(quota, now):
                 self._quota_task(h)
-                snapshot[h] = make_quota(h, fetched_at=now, reason="额度窗口已重置, 正在刷新")
+                snapshot[h] = self._prune_quota(quota, now)
         return snapshot
 
     async def close_quotas(self):
@@ -272,7 +283,7 @@ class Service:
                 return {"status": "failed", "reason": "等待会话锁超时"}
             try:
                 note = evaluate_quota_advice(wild=False, quotas=quotas, source_harness=source,
-                                              target_harness=hosts[endpoint])
+                                              target_harness=hosts[endpoint], now=self.clock())
                 return await self._deliver(reg, caller, endpoint, append_quota_note(body, note),
                                            direct, copies, deadline)
             finally:
@@ -280,7 +291,7 @@ class Service:
 
         receipts = await asyncio.gather(*(deliver(e) for e in targets))
         result = {"receipts": dict(zip(targets, receipts, strict=True))}
-        if warnings := low_warnings(quotas, involved):
+        if warnings := low_warnings(quotas, involved, self.clock()):
             result["warnings"] = warnings
         return result
 
@@ -553,7 +564,7 @@ def create_app(service):
                     caller = str(Endpoint.parse(caller))
                 if request.method == "GET":
                     params = dict(request.query)
-                    for key in ("inspect", "refresh"):
+                    for key in ("inspect", "refresh", "full"):
                         if key in params:
                             if params[key] not in ("true", "false"):
                                 raise ValueError(f"{key} 需要 true 或 false")
@@ -571,7 +582,7 @@ def create_app(service):
                     params["cwd"] = unquote(request.headers.get("X-A2A-Cwd", ""))
                 # 在 HTTP 边界拦截多余参数及伪布尔值, 避免字符串 "false" 开启 force.
                 for key in ("force", "alone", "replace", "as_twin", "replace_twin", "twin_only",
-                            "inspect", "all", "wild", "refresh"):
+                            "inspect", "all", "wild", "refresh", "full"):
                     if key in params and type(params[key]) is not bool:
                         raise ValueError(f"{key} 必须是布尔值")
                 try:

@@ -5,6 +5,7 @@ import csv
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import time
 
@@ -16,6 +17,7 @@ WILD_EXIT_WEEKLY_PCT = 10.0
 WILD_DAILY_RESERVE_PCT = {"agy": 5.0, "codex": 10.0}
 WILD_HOURLY_5H_RESERVE_PCT = {"agy": 10.0, "codex": 10.0}
 WINDOWS = {"weekly": "周", "fiveHour": "5h"}
+MAX_STALE_SECONDS = 3600.0
 
 
 def checked_number(value, maximum):
@@ -34,8 +36,16 @@ def make_window(remaining_pct, resets_at):
 def make_quota(harness, *, weekly=None, fiveHour=None, fetched_at=None, reason=None):
     if weekly is None and fiveHour is None and not reason:
         reason = "未找到周或 5h 额度窗口"
+    fetched = time.time() if fetched_at is None else fetched_at
     return {"harness": harness, "available": reason is None, "weekly": weekly, "fiveHour": fiveHour,
-            "fetchedAt": time.time() if fetched_at is None else fetched_at, "reason": reason}
+            "fetchedAt": fetched, "lastAttemptAt": fetched, "reason": reason, "stale": False, "refreshError": None}
+
+
+def expired_windows(quota, now):
+    # 即使刷新仍在进行或失败冷却尚未结束, 旧窗口也不能跨过重置点或缓存上限.
+    too_old = not 0 <= now - quota["fetchedAt"] < MAX_STALE_SECONDS
+    return [kind for kind in WINDOWS if (window := quota[kind])
+            and (too_old or (window["resetsAt"] is not None and window["resetsAt"] <= now))]
 
 
 def window_safety(harness, kind, window, now):
@@ -57,11 +67,16 @@ def window_safety(harness, kind, window, now):
 
 
 def quota_view(quota, now):
-    view = quota.copy()
+    view = {**quota, "ageSec": round(max(0.0, now - quota["fetchedAt"]), 1)}
     for kind in WINDOWS:
         if window := quota[kind]:
             view[kind] = {**window, "safety": window_safety(quota["harness"], kind, window, now)}
     return view
+
+
+def stale_note(quota, age):
+    elapsed = f"{int(age)}s" if age < 60 else f"{int(age // 60)}m"
+    return f"(缓存 {elapsed} 前, 刷新失败: {quota['refreshError']})"
 
 
 def quota_windows(quota):
@@ -81,13 +96,15 @@ def format_pct(value):
     return f"{value:.2f}%"
 
 
-def low_warnings(quotas, harnesses):
+def low_warnings(quotas, harnesses, now=None):
+    now = time.time() if now is None else now
     warnings = []
     for h in dict.fromkeys(harnesses):
         if h is None:
             continue
         weekly = quotas[h]["weekly"]
-        if quotas[h]["available"] and weekly and weekly["remainingPct"] < NORMAL_LOW_WEEKLY_PCT:
+        if (quotas[h]["available"] and weekly and weekly["remainingPct"] < NORMAL_LOW_WEEKLY_PCT
+                and "weekly" not in expired_windows(quotas[h], now)):
             reset = weekly["resetAt"] or "未知"
             pct = format_pct(weekly["remainingPct"])
             warnings.append(f"{h} 周额度剩余 {pct} (低于 5%, 重置时间 {reset}).")
@@ -137,7 +154,7 @@ def _wild_advice(quota, now):
 
 def evaluate_quota_advice(*, wild, quotas, source_harness=None, target_harness=None, query=False, now=None):
     if not wild and not query:
-        return "\n".join(low_warnings(quotas, (source_harness, target_harness))) or None
+        return "\n".join(low_warnings(quotas, (source_harness, target_harness), now)) or None
     current = time.time() if now is None else now
     if target_harness is not None:
         prefix = "如果你当前处于 wild mode, " if query else "行动建议: "
@@ -153,6 +170,8 @@ def _wild_quota_line(role, quota, now):
     if not quota["available"]:
         return f"{title}  无法读取额度 ({quota['reason']})"
     parts = [title]
+    if quota["stale"]:
+        parts.append(stale_note(quota, now - quota["fetchedAt"]))
     for kind, label, window in quota_windows(quota):
         if window is None:
             parts.append(f"{label}额度未知")
@@ -182,19 +201,56 @@ def append_quota_note(body, note):
     return body + "\n\n[a2a:quota]\n" + note if note else body
 
 
-async def command_output(*args, timeout, env=None):
-    """额度与显卡只读命令共用超时和取消清理, 不转发可能含私密信息的 stderr."""
+def diagnostic(message, detail):
+    """仅附带末行短诊断, 含凭证、结构化载荷或疑似密钥时只保留错误类别."""
+    line = detail.rstrip().splitlines()[-1] if detail.strip() else ""
+    line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line)
+    line = "".join(c for c in line if c.isprintable()).split("?", 1)[0].strip()
+    # 冗长地址整体隐去, 保留 Post "...": EOF 等有用的故障描述.
+    line = re.sub(r"""https?://[^\s"']{22,}""", "<URL>", line)
+    if not line or re.search(
+        r"(?i)token|secret|password|passwd|credential|private|authorization|bearer|cookie|api[_ -]?key|"
+        r"\bkey\s*[:=]|\bsk-|\bbasic\s+|"
+        r"密钥|密码|令牌|[{}@]|[a-z0-9_/+=.-]{24,}", line
+    ):
+        return message
+    return f"{message}: {line[:120]}"
+
+
+class CommandFailed(OSError):
+    """只读命令非零退出, 错误消息已脱敏."""
+
+
+async def _stderr_tail(stream):
+    # 持续排空管道, 内存中只保留末尾 4 KiB. 丢弃被截断的半行, 避免漏掉敏感字段名.
+    tail = b""
+    truncated = False
+    while chunk := await stream.read(16384):
+        tail += chunk
+        if len(tail) > 4096:
+            tail = tail[-4096:]
+            truncated = True
+    if truncated:
+        tail = tail.partition(b"\n")[2]
+    return tail.decode(errors="replace")
+
+
+async def command_output(*args, timeout, env=None, label=None):
+    """额度与显卡只读命令共用超时和取消清理."""
     async with asyncio.timeout(timeout):
         process = await asyncio.create_subprocess_exec(
-            *args, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            *args, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        # 超时取消时仍要排空管道, 否则满缓冲区会让退出后的 wait() 一直挂起.
+        io = asyncio.gather(process.stdout.read(), _stderr_tail(process.stderr), process.wait())
         try:
-            out, _ = await process.communicate()
+            out, err, code = await asyncio.shield(io)
         finally:
             if process.returncode is None:
                 process.kill()
-                await process.wait()
-        if process.returncode:
-            raise OSError(f"{Path(args[0]).name} 退出码 {process.returncode}")
+            if not io.done():
+                await io
+        if code:
+            raise CommandFailed(diagnostic(f"{label or Path(args[0]).name} 退出码 {code}", err))
         return out
 
 

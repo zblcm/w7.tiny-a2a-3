@@ -77,8 +77,9 @@ class AsyncClient:
     async def my_name(self) -> str | None:
         return await self.get_name()
 
-    async def my_twin(self, *, inspect: bool = True) -> dict | None:
-        return await self._request("twin", get=True, inspect="true" if inspect else "false")
+    async def my_twin(self, *, inspect: bool = True, full: bool = False) -> dict | None:
+        return await self._request("twin", get=True, inspect="true" if inspect else "false",
+                                   **({"full": "true"} if full else {}))
 
     async def twin_endpoint(self) -> str | None:
         twin = await self.my_twin(inspect=False)

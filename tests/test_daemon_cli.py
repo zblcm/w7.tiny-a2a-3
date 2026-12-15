@@ -439,6 +439,68 @@ class DaemonTest(Hosts):
         _, out, _ = await self.command("status", "--json")
         self.assertEqual(json.loads(out)["sessions"]["agy:a"]["lastReply"], "第一行\n第二行")
 
+    def test_management_help_and_conflicting_twin_options(self):
+        for command, actions in (
+            ("twin", {"spawn": "互补宿主", "bind": "不唤醒", "unbind": "不归档", "archive": "归档当前拍档"}),
+            ("name", {"get": "查询", "set": "登记", "rm": "移除"}),
+            ("group", {"ls": "列出", "set": "替换全部成员", "rm": "删除群组"}),
+        ):
+            for action, meaning in actions.items():
+                with self.subTest(command=command, action=action):
+                    for args in ([command], [command, action]):
+                        out = io.StringIO()
+                        with redirect_stdout(out), self.assertRaises(SystemExit) as done:
+                            cli.main([*args, "-h"])
+                        self.assertEqual(done.exception.code, 0)
+                        self.assertIn(meaning, out.getvalue())
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            cli.main(["twin", "--full", "--endpoint"])
+        self.assertEqual(error.exception.code, 2)
+
+    async def test_unnamed_status_and_twin_reply_lengths(self):
+        code, out, err = await self.command("--as", "codex:b", "twin", "--full", "bind", "agy:a")
+        self.assertEqual((code, err), (0, ""))
+        self.assertFalse(self.log.exists())
+        reply = "第一行\n  第二行 " + "字" * 1100 + "\n最后一行"
+        self.transcript("a", [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": reply}])
+        summary = " ".join(reply.split())
+        _, out, _ = await self.command("status", "agy:a")
+        self.assertEqual(out.splitlines()[0], "agy:a  -  active  -  -  " + summary[:77] + "...")
+        args = ("twin", "--as", "codex:b")
+        _, out, _ = await self.command(*args)
+        self.assertIn("lastReply " + summary[:117] + "...\n", out)
+        self.assertNotIn("最后一行", out)
+        self.assertIn("lastReply " + reply + "\n", (await self.command(*args, "--full"))[1])
+        self.assertEqual(json.loads((await self.command(*args, "--json"))[1])["lastReply"], reply[:1000])
+        with self.assertRaisesRegex(A2AError, "full"):
+            await self.b._request("twin", get=True, full="yes")
+
+        # Codex 也必须在宿主读取处解除 1000 字限制, 保留换行和原始缩进.
+        original = self.response
+        def respond(method, params):
+            if method == "thread/items/list":
+                return {"data": [{"completedAtMs": 1, "item": {"type": "agentMessage", "text": reply}}]}
+            return original(method, params)
+        with patch.object(self, "response", respond):
+            _, out, _ = await self.command("twin", "--as", "agy:a", "--full", "--json")
+            self.assertEqual(json.loads(out)["lastReply"], reply)
+            self.assertEqual((await self.a.my_twin())["lastReply"], reply[:1000])
+
+    async def test_compact_models_and_original_json(self):
+        code, out, err = await self.command("models")
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(out.startswith("pair  gemini-4-carbon <-> gpt-6.3-astra\n"))
+        self.assertIn("effort  agy_to_codex  low->low", out)
+        self.assertIn("xhigh->high", out)
+        self.assertIn("agy  gemini-4-carbon  efforts=low,medium,high  default=medium", out)
+        self.assertIn("codex  m2  efforts=-  default=-", out)
+        self.assertEqual(json.loads((await self.command("models", "--json"))[1]), await self.a.models())
+        self.rpc_fail["model/list"] = "denied"
+        _, out, _ = await self.command("models", "--harness", "codex")
+        self.assertIn("codex  不可用:", out)
+        self.assertIn("denied", out)
+        self.assertNotIn("\nagy  ", out)
+
     async def test_twin_detail_and_registry_only(self):
         await self.pair()
         self.transcript("a", [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "来自 AGY",
