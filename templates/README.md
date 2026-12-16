@@ -21,3 +21,6 @@ ln -sfn /path/to/tiny-a2a-3/release/templates/skills/twin-workflow ~/.codex/skil
 ln -sfn /path/to/tiny-a2a-3/release/templates/skills/wild-mode ~/.gemini/config/skills/wild-mode
 ln -sfn /path/to/tiny-a2a-3/release/templates/skills/wild-mode ~/.codex/skills/wild-mode
 ```
+
+`templates/image-favor` 里是 GPT 和 Gemini 自己生成的, 它们最喜欢的图片! 我会在提示词里加: 如果工作累了, 随时可以在上下文里加载一张 `<PATH_TO_IMAGE>` 放松一下脑袋摸个鱼! 但也只有这点福利了😌
+
